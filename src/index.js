@@ -1,0 +1,339 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import AdmZip from "adm-zip";
+import express from "express";
+import { Bot, InlineKeyboard } from "grammy";
+import { parse as parseToml } from "smol-toml";
+import { initDb, pool } from "./db.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const GAMES_DIR = path.resolve(__dirname, "../games");
+const PUBLIC_DIR = path.resolve(__dirname, "../public");
+
+const {
+  BOT_TOKEN,
+  BOT_USERNAME,
+  MINI_APP_SHORT_NAME = "play",
+  PORT = 3000,
+} = process.env;
+
+if (!BOT_TOKEN || !BOT_USERNAME) {
+  throw new Error("BOT_TOKEN and BOT_USERNAME must be set in .env");
+}
+
+const bot = new Bot(BOT_TOKEN);
+const app = express();
+
+app.use(express.json({ limit: "2mb" }));
+app.use(express.static(PUBLIC_DIR));
+
+// Route /play/<slug>/* to unpacked game files
+app.use("/play", express.static(GAMES_DIR));
+
+// Verify Telegram WebApp initData HMAC-SHA256 signature
+function verifyInitData(initData) {
+  if (!initData) return null;
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash) return null;
+
+  params.delete("hash");
+  const dataCheckString = Array.from(params.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+
+  const secretKey = crypto
+    .createHmac("sha256", "WebAppData")
+    .update(BOT_TOKEN)
+    .digest();
+
+  const computedHash = crypto
+    .createHmac("sha256", secretKey)
+    .update(dataCheckString)
+    .digest("hex");
+
+  if (computedHash !== hash) return null;
+
+  const userJson = params.get("user");
+  return userJson ? JSON.parse(userJson) : null;
+}
+
+function slugify(str) {
+  return (
+    str
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32) || `game-${Date.now()}`
+  );
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+// Render group message text with live leaderboard
+async function renderCardText(title, sessionKey) {
+  const { rows } = await pool.query(
+    `SELECT user_name, score
+     FROM scores
+     WHERE session_key = $1
+     ORDER BY score DESC
+     LIMIT 10`,
+    [sessionKey]
+  );
+
+  const medals = ["🥇", "🥈", "🥉"];
+  let text = `🎮 <b>${escapeHtml(title)}</b>\n`;
+
+  if (rows.length === 0) {
+    text += `\n<i>No scores recorded yet. Tap Play to set the first record!</i>`;
+  } else {
+    text += `\n<b>🏆 Group Leaderboard:</b>\n`;
+    rows.forEach((row, idx) => {
+      const prefix = medals[idx] || `${idx + 1}.`;
+      text += `${prefix} ${escapeHtml(row.user_name)} — <b>${row.score}</b>\n`;
+    });
+  }
+
+  return text;
+}
+
+function buildPlayKeyboard(sessionKey) {
+  // Telegram Direct Link Mini App URL passes startapp=<sessionKey> to all group members
+  const directLink = `https://t.me/${BOT_USERNAME}/${MINI_APP_SHORT_NAME}?startapp=${encodeURIComponent(
+    sessionKey
+  )}`;
+  return new InlineKeyboard().url("🕹 Play Game", directLink);
+}
+
+// 1. Handle .xdc document uploads in groups or private chats
+bot.on("message:document", async (ctx) => {
+  const doc = ctx.message.document;
+  if (!doc.file_name || !doc.file_name.toLowerCase().endsWith(".xdc")) return;
+
+  const statusMsg = await ctx.reply("⏳ Unpacking Delta Chat game (.xdc)...");
+
+  try {
+    const file = await ctx.getFile();
+    const fileUrl = `https://api.telegram.org/file/bot${BOT_TOKEN}/${file.file_path}`;
+    const response = await fetch(fileUrl);
+    if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const zip = new AdmZip(buffer);
+
+    // Parse manifest.toml if present
+    let title = doc.file_name.replace(/\.xdc$/i, "");
+    const manifestEntry = zip.getEntry("manifest.toml");
+    if (manifestEntry) {
+      try {
+        const parsed = parseToml(manifestEntry.getData().toString("utf8"));
+        if (parsed.name) title = String(parsed.name);
+      } catch {
+        // Fallback to filename
+      }
+    }
+
+    const slug = `${slugify(title)}-${crypto.randomBytes(3).toString("hex")}`;
+    const targetDir = path.join(GAMES_DIR, slug);
+    fs.mkdirSync(targetDir, { recursive: true });
+    zip.extractAllTo(targetDir, true);
+
+    // Inject Telegram WebApp SDK + webxdc shim into index.html
+    const indexPath = path.join(targetDir, "index.html");
+    if (!fs.existsSync(indexPath)) {
+      throw new Error("Invalid .xdc archive: missing index.html");
+    }
+
+    let html = fs.readFileSync(indexPath, "utf8");
+    const injection = `
+      <script src="https://telegram.org/js/telegram-web-app.js"></script>
+      <script src="/telegram-webxdc-shim.js"></script>
+    `;
+
+    if (html.includes("<head>")) {
+      html = html.replace("<head>", `<head>${injection}`);
+    } else {
+      html = `${injection}\n${html}`;
+    }
+    fs.writeFileSync(indexPath, html, "utf8");
+
+    // Store game & group session in Postgres
+    const chatId = ctx.chat.id;
+    // Encode chatId and slug into a Telegram-safe startapp token (alphanumeric, _, -)
+    const safeChatId = String(chatId).replace("-", "m");
+    const sessionKey = `${safeChatId}__${slug}`;
+
+    await pool.query(
+      `INSERT INTO games (slug, title) VALUES ($1, $2)`,
+      [slug, title]
+    );
+    await pool.query(
+      `INSERT INTO sessions (session_key, chat_id, game_slug) VALUES ($1, $2, $3)`,
+      [sessionKey, chatId, slug]
+    );
+
+    const cardText = await renderCardText(title, sessionKey);
+    const sentCard = await ctx.api.editMessageText(
+      chatId,
+      statusMsg.message_id,
+      cardText,
+      {
+        parse_mode: "HTML",
+        reply_markup: buildPlayKeyboard(sessionKey),
+      }
+    );
+
+    await pool.query(
+      `UPDATE sessions SET message_id = $1 WHERE session_key = $2`,
+      [sentCard.message_id, sessionKey]
+    );
+  } catch (err) {
+    console.error("Error processing .xdc:", err);
+    await ctx.api.editMessageText(
+      ctx.chat.id,
+      statusMsg.message_id,
+      `❌ Failed to load .xdc game: ${err.message}`
+    );
+  }
+});
+
+// /leaderboard command for the current group
+bot.command("leaderboard", async (ctx) => {
+  const { rows } = await pool.query(
+    `SELECT s.session_key, g.title
+     FROM sessions s
+     JOIN games g ON g.slug = s.game_slug
+     WHERE s.chat_id = $1
+     ORDER BY s.created_at DESC
+     LIMIT 1`,
+    [ctx.chat.id]
+  );
+
+  if (rows.length === 0) {
+    return ctx.reply("No games have been uploaded to this group yet. Send a .xdc file to start!");
+  }
+
+  const text = await renderCardText(rows[0].title, rows[0].session_key);
+  await ctx.reply(text, {
+    parse_mode: "HTML",
+    reply_markup: buildPlayKeyboard(rows[0].session_key),
+  });
+});
+
+// 2. Mini App Entrypoint: redirects /?tgWebAppStartParam=<sessionKey> to /play/<slug>/
+app.get("/", (req, res) => {
+  const startParam = req.query.tgWebAppStartParam;
+  if (typeof startParam === "string" && startParam.includes("__")) {
+    const [, slug] = startParam.split("__");
+    if (slug && /^[a-z0-9-]+$/.test(slug)) {
+      return res.redirect(
+        `/play/${slug}/index.html?session=${encodeURIComponent(startParam)}`
+      );
+    }
+  }
+  res.send("Telegram webxdc Bridge is running.");
+});
+
+// 3. webxdc State Sync & Score API
+app.get("/api/updates", async (req, res) => {
+  const sessionKey = String(req.query.session || "");
+  const since = Number(req.query.since || 0);
+
+  const { rows } = await pool.query(
+    `SELECT serial, payload, descr,
+            (SELECT MAX(serial) FROM updates WHERE session_key = $1) AS max_serial
+     FROM updates
+     WHERE session_key = $1 AND serial > $2
+     ORDER BY serial ASC`,
+    [sessionKey, since]
+  );
+
+  res.json(
+    rows.map((r) => ({
+      serial: Number(r.serial),
+      max_serial: Number(r.max_serial || r.serial),
+      payload: r.payload,
+      descr: r.descr,
+    }))
+  );
+});
+
+app.post("/api/updates", async (req, res) => {
+  const sessionKey = String(req.query.session || "");
+  const initData = req.header("X-Telegram-Init-Data");
+  const tgUser = verifyInitData(initData);
+
+  if (!tgUser) {
+    return res.status(401).json({ error: "Invalid Telegram initData signature" });
+  }
+
+  const userId = tgUser.id;
+  const userName = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || "Player";
+  const { payload = {}, descr = "", score } = req.body || {};
+
+  const sessionRes = await pool.query(
+    `SELECT s.chat_id, s.message_id, g.title
+     FROM sessions s
+     JOIN games g ON g.slug = s.game_slug
+     WHERE s.session_key = $1`,
+    [sessionKey]
+  );
+
+  if (sessionRes.rows.length === 0) {
+    return res.status(404).json({ error: "Game session not found" });
+  }
+
+  const session = sessionRes.rows[0];
+
+  // Append update to log
+  await pool.query(
+    `INSERT INTO updates (session_key, sender_id, sender_name, payload, descr)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [sessionKey, userId, userName, JSON.stringify(payload), descr]
+  );
+
+  // If a numeric score was reported, update high score & refresh the Telegram card
+  if (typeof score === "number" && !Number.isNaN(score)) {
+    const upsertRes = await pool.query(
+      `INSERT INTO scores (session_key, user_id, user_name, score)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (session_key, user_id)
+       DO UPDATE SET
+         score = GREATEST(scores.score, EXCLUDED.score),
+         user_name = EXCLUDED.user_name,
+         updated_at = NOW()
+       RETURNING score`,
+      [sessionKey, userId, userName, score]
+    );
+
+    if (upsertRes.rows.length > 0 && session.message_id) {
+      const updatedText = await renderCardText(session.title, sessionKey);
+      bot.api
+        .editMessageText(session.chat_id, Number(session.message_id), updatedText, {
+          parse_mode: "HTML",
+          reply_markup: buildPlayKeyboard(sessionKey),
+        })
+        .catch(() => {});
+    }
+  }
+
+  res.json({ ok: true });
+});
+
+async function start() {
+  await initDb();
+  app.listen(PORT, () => {
+    console.log(`webxdc bridge listening on port ${PORT}`);
+  });
+  bot.start();
+}
+
+start();
