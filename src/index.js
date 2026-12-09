@@ -16,6 +16,7 @@ const {
   BOT_TOKEN,
   BOT_USERNAME,
   MINI_APP_SHORT_NAME = "play",
+  TELEGRAM_PROXY_URL = "https://api.telegram.org",
   PORT = 3000,
 } = process.env;
 
@@ -23,7 +24,13 @@ if (!BOT_TOKEN || !BOT_USERNAME) {
   throw new Error("BOT_TOKEN and BOT_USERNAME must be set in .env");
 }
 
-const bot = new Bot(BOT_TOKEN);
+const TELEGRAM_API_BASE = TELEGRAM_PROXY_URL.replace(/\/+$/, "");
+
+const bot = new Bot(BOT_TOKEN, {
+  client: {
+    apiRoot: TELEGRAM_API_BASE,
+  },
+});
 const app = express();
 
 app.use(express.json({ limit: "2mb" }));
@@ -122,7 +129,7 @@ bot.on("message:document", async (ctx) => {
 
   try {
     const file = await ctx.getFile();
-    const fileUrl = `https://api.telegram.org/file/bot${BOT_TOKEN}/${file.file_path}`;
+    const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
     const response = await fetch(fileUrl);
     if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
 
