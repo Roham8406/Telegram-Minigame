@@ -1,4 +1,4 @@
-app:
+  app:
     build: .
     container_name: webxdc-app
     restart: unless-stopped
