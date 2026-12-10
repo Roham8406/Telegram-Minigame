@@ -47,6 +47,24 @@ app.use(express.json({ limit: "2mb" }));
 app.use(express.static(PUBLIC_DIR));
 app.use("/play", express.static(GAMES_DIR));
 
+// Route root-relative game assets (e.g., /__mint__/index.css, /index.js) using Referer slug
+app.use((req, res, next) => {
+  if (req.method !== "GET" || req.path.startsWith("/api/") || req.path.startsWith("/play/")) {
+    return next();
+  }
+  const referer = req.get("referer") || "";
+  const match = referer.match(/\/play\/([a-z0-9-]+)\//);
+  if (match) {
+    const candidate = path.resolve(GAMES_DIR, match[1], req.path.replace(/^\/+/, ""));
+    const gameRoot = path.resolve(GAMES_DIR, match[1]);
+    if (candidate.startsWith(gameRoot + path.sep) && fs.existsSync(candidate)) {
+      return res.sendFile(candidate);
+    }
+  }
+  next();
+});
+
+
 function verifyInitData(initData) {
   if (!initData) return null;
   const params = new URLSearchParams(initData);
