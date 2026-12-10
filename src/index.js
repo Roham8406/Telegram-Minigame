@@ -17,12 +17,19 @@ const {
   BOT_USERNAME,
   MINI_APP_SHORT_NAME = "play",
   TELEGRAM_PROXY_URL = "https://api.telegram.org",
+  ADMIN_IDS = "",
   PORT = 3000,
 } = process.env;
 
 if (!BOT_TOKEN || !BOT_USERNAME) {
   throw new Error("BOT_TOKEN and BOT_USERNAME must be set in .env");
 }
+
+const ALLOWED_ADMINS = new Set(
+  ADMIN_IDS.split(",")
+    .map((id) => Number(id.trim()))
+    .filter((id) => Number.isInteger(id) && id > 0)
+);
 
 const TELEGRAM_API_BASE = TELEGRAM_PROXY_URL.replace(/\/+$/, "");
 
@@ -31,15 +38,13 @@ const bot = new Bot(BOT_TOKEN, {
     apiRoot: TELEGRAM_API_BASE,
   },
 });
+
 const app = express();
 
 app.use(express.json({ limit: "2mb" }));
 app.use(express.static(PUBLIC_DIR));
-
-// Route /play/<slug>/* to unpacked game files
 app.use("/play", express.static(GAMES_DIR));
 
-// Verify Telegram WebApp initData HMAC-SHA256 signature
 function verifyInitData(initData) {
   if (!initData) return null;
   const params = new URLSearchParams(initData);
@@ -85,7 +90,6 @@ function escapeHtml(str) {
     .replace(/>/g, "&gt;");
 }
 
-// Render group message text with live leaderboard
 async function renderCardText(title, sessionKey) {
   const { rows } = await pool.query(
     `SELECT user_name, score
@@ -113,17 +117,21 @@ async function renderCardText(title, sessionKey) {
 }
 
 function buildPlayKeyboard(sessionKey) {
-  // Telegram Direct Link Mini App URL passes startapp=<sessionKey> to all group members
   const directLink = `https://t.me/${BOT_USERNAME}/${MINI_APP_SHORT_NAME}?startapp=${encodeURIComponent(
     sessionKey
   )}`;
   return new InlineKeyboard().url("🕹 Play Game", directLink);
 }
 
-// 1. Handle .xdc document uploads in groups or private chats
+// 1. Handle .xdc document uploads (restricted to ALLOWED_ADMINS)
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
   if (!doc.file_name || !doc.file_name.toLowerCase().endsWith(".xdc")) return;
+
+  const senderId = ctx.from?.id;
+  if (!senderId || !ALLOWED_ADMINS.has(senderId)) {
+    return ctx.reply("⛔ Only configured bot admins can upload new .xdc games.");
+  }
 
   const statusMsg = await ctx.reply("⏳ Unpacking Delta Chat game (.xdc)...");
 
@@ -136,7 +144,6 @@ bot.on("message:document", async (ctx) => {
     const buffer = Buffer.from(await response.arrayBuffer());
     const zip = new AdmZip(buffer);
 
-    // Parse manifest.toml if present
     let title = doc.file_name.replace(/\.xdc$/i, "");
     const manifestEntry = zip.getEntry("manifest.toml");
     if (manifestEntry) {
@@ -150,10 +157,21 @@ bot.on("message:document", async (ctx) => {
 
     const slug = `${slugify(title)}-${crypto.randomBytes(3).toString("hex")}`;
     const targetDir = path.join(GAMES_DIR, slug);
+
+    // Prevent Zip-Slip path traversal before extracting
+    for (const entry of zip.getEntries()) {
+      const resolvedPath = path.resolve(targetDir, entry.entryName);
+      if (
+        resolvedPath !== targetDir &&
+        !resolvedPath.startsWith(targetDir + path.sep)
+      ) {
+        throw new Error("Unsafe file path detected inside .xdc archive");
+      }
+    }
+
     fs.mkdirSync(targetDir, { recursive: true });
     zip.extractAllTo(targetDir, true);
 
-    // Inject Telegram WebApp SDK + webxdc shim into index.html
     const indexPath = path.join(targetDir, "index.html");
     if (!fs.existsSync(indexPath)) {
       throw new Error("Invalid .xdc archive: missing index.html");
@@ -172,9 +190,7 @@ bot.on("message:document", async (ctx) => {
     }
     fs.writeFileSync(indexPath, html, "utf8");
 
-    // Store game & group session in Postgres
     const chatId = ctx.chat.id;
-    // Encode chatId and slug into a Telegram-safe startapp token (alphanumeric, _, -)
     const safeChatId = String(chatId).replace("-", "m");
     const sessionKey = `${safeChatId}__${slug}`;
 
@@ -225,7 +241,7 @@ bot.command("leaderboard", async (ctx) => {
   );
 
   if (rows.length === 0) {
-    return ctx.reply("No games have been uploaded to this group yet. Send a .xdc file to start!");
+    return ctx.reply("No games have been uploaded to this group yet.");
   }
 
   const text = await renderCardText(rows[0].title, rows[0].session_key);
@@ -235,7 +251,7 @@ bot.command("leaderboard", async (ctx) => {
   });
 });
 
-// 2. Mini App Entrypoint: redirects /?tgWebAppStartParam=<sessionKey> to /play/<slug>/
+// 2. Mini App Entrypoint
 app.get("/", (req, res) => {
   const startParam = req.query.tgWebAppStartParam;
   if (typeof startParam === "string" && startParam.includes("__")) {
@@ -251,6 +267,11 @@ app.get("/", (req, res) => {
 
 // 3. webxdc State Sync & Score API
 app.get("/api/updates", async (req, res) => {
+  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"));
+  if (!tgUser) {
+    return res.status(401).json({ error: "Invalid Telegram initData signature" });
+  }
+
   const sessionKey = String(req.query.session || "");
   const since = Number(req.query.since || 0);
 
@@ -275,8 +296,7 @@ app.get("/api/updates", async (req, res) => {
 
 app.post("/api/updates", async (req, res) => {
   const sessionKey = String(req.query.session || "");
-  const initData = req.header("X-Telegram-Init-Data");
-  const tgUser = verifyInitData(initData);
+  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"));
 
   if (!tgUser) {
     return res.status(401).json({ error: "Invalid Telegram initData signature" });
@@ -300,14 +320,12 @@ app.post("/api/updates", async (req, res) => {
 
   const session = sessionRes.rows[0];
 
-  // Append update to log
   await pool.query(
     `INSERT INTO updates (session_key, sender_id, sender_name, payload, descr)
      VALUES ($1, $2, $3, $4, $5)`,
     [sessionKey, userId, userName, JSON.stringify(payload), descr]
   );
 
-  // If a numeric score was reported, update high score & refresh the Telegram card
   if (typeof score === "number" && !Number.isNaN(score)) {
     const upsertRes = await pool.query(
       `INSERT INTO scores (session_key, user_id, user_name, score)
@@ -337,6 +355,7 @@ app.post("/api/updates", async (req, res) => {
 
 async function start() {
   await initDb();
+  console.log(`Loaded ${ALLOWED_ADMINS.size} admin ID(s)`);
   app.listen(PORT, () => {
     console.log(`webxdc bridge listening on port ${PORT}`);
   });
