@@ -181,7 +181,10 @@ bot.on("message:document", async (ctx) => {
     }
 
     let html = fs.readFileSync(indexPath, "utf8");
+    html = html.replace(/(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js)/g, '$1="');
+
     const injection = `
+      <base href="/play/${slug}/">
       <script src="https://telegram.org/js/telegram-web-app.js"></script>
       <script src="/telegram-webxdc-shim.js"></script>
     `;
