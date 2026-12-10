@@ -25,13 +25,15 @@ if (!BOT_TOKEN || !BOT_USERNAME) {
   throw new Error("BOT_TOKEN and BOT_USERNAME must be set in .env");
 }
 
+const CLEAN_BOT_USERNAME = BOT_USERNAME.replace(/^@+/, "").trim();
+const CLEAN_SHORT_NAME = MINI_APP_SHORT_NAME.replace(/^\/+|\/+$/g, "").trim();
+const TELEGRAM_API_BASE = TELEGRAM_PROXY_URL.replace(/\/+$/, "");
+
 const ALLOWED_ADMINS = new Set(
   ADMIN_IDS.split(",")
     .map((id) => Number(id.trim()))
     .filter((id) => Number.isInteger(id) && id > 0)
 );
-
-const TELEGRAM_API_BASE = TELEGRAM_PROXY_URL.replace(/\/+$/, "");
 
 const bot = new Bot(BOT_TOKEN, {
   client: {
@@ -79,7 +81,7 @@ function slugify(str) {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 32) || `game-${Date.now()}`
+      .slice(0, 24) || `game-${Date.now()}`
   );
 }
 
@@ -117,9 +119,10 @@ async function renderCardText(title, sessionKey) {
 }
 
 function buildPlayKeyboard(sessionKey) {
-  const directLink = `https://t.me/${BOT_USERNAME}/${MINI_APP_SHORT_NAME}?startapp=${encodeURIComponent(
-    sessionKey
-  )}`;
+  const base = CLEAN_SHORT_NAME
+    ? `https://t.me/${CLEAN_BOT_USERNAME}/${CLEAN_SHORT_NAME}`
+    : `https://t.me/${CLEAN_BOT_USERNAME}`;
+  const directLink = `${base}?startapp=${encodeURIComponent(sessionKey)}`;
   return new InlineKeyboard().url("🕹 Play Game", directLink);
 }
 
@@ -355,7 +358,7 @@ app.post("/api/updates", async (req, res) => {
 
 async function start() {
   await initDb();
-  console.log(`Loaded ${ALLOWED_ADMINS.size} admin ID(s)`);
+  console.log(`Bot: @${CLEAN_BOT_USERNAME} | App: ${CLEAN_SHORT_NAME || "(main)"} | Admins: ${ALLOWED_ADMINS.size}`);
   app.listen(PORT, () => {
     console.log(`webxdc bridge listening on port ${PORT}`);
   });

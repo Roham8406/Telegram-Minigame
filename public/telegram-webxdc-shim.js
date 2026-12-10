@@ -8,7 +8,6 @@
   const user = tg?.initDataUnsafe?.user || { id: 999999, first_name: "Guest" };
   const startParam = tg?.initDataUnsafe?.start_param || "";
 
-  // Extract sessionKey from Telegram's ?tgWebAppStartParam=<sessionKey> or URL path
   const urlParams = new URLSearchParams(window.location.search);
   const pathParts = window.location.pathname.split("/").filter(Boolean);
   const fallbackGame = pathParts[1] || "default";
