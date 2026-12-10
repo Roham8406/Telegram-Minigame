@@ -47,23 +47,36 @@ app.use(express.json({ limit: "2mb" }));
 app.use(express.static(PUBLIC_DIR));
 app.use("/play", express.static(GAMES_DIR));
 
-// Route root-relative game assets (e.g., /__mint__/index.css, /index.js) using Referer slug
 app.use((req, res, next) => {
-  if (req.method !== "GET" || req.path.startsWith("/api/") || req.path.startsWith("/play/")) {
+  if (req.method !== "GET" || req.path.startsWith("/api/")) {
     return next();
   }
-  const referer = req.get("referer") || "";
-  const match = referer.match(/\/play\/([a-z0-9-]+)\//);
-  if (match) {
-    const candidate = path.resolve(GAMES_DIR, match[1], req.path.replace(/^\/+/, ""));
-    const gameRoot = path.resolve(GAMES_DIR, match[1]);
-    if (candidate.startsWith(gameRoot + path.sep) && fs.existsSync(candidate)) {
-      return res.sendFile(candidate);
+
+  let slug = null;
+  let relPath = req.path.replace(/^\/+/, "");
+
+  const playMatch = req.path.match(/^\/play\/([a-z0-9-]+)\/(.+)$/);
+  if (playMatch) {
+    slug = playMatch[1];
+    relPath = playMatch[2];
+  } else {
+    const referer = req.get("referer") || "";
+    const refMatch = referer.match(/\/play\/([a-z0-9-]+)\//);
+    if (refMatch) slug = refMatch[1];
+  }
+
+  if (slug) {
+    const gameRoot = path.resolve(GAMES_DIR, slug);
+    for (const candidateRel of [relPath, path.join("__mint__", relPath)]) {
+      const candidate = path.resolve(gameRoot, candidateRel);
+      if (candidate.startsWith(gameRoot + path.sep) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return res.sendFile(candidate);
+      }
     }
   }
+
   next();
 });
-
 
 function verifyInitData(initData) {
   if (!initData) return null;
