@@ -47,29 +47,42 @@ app.use(express.json({ limit: "2mb" }));
 app.use(express.static(PUBLIC_DIR));
 app.use("/play", express.static(GAMES_DIR));
 
+function getSlugFromRequest(req) {
+  const playMatch = req.path.match(/^\/play\/([a-z0-9-]+)\//);
+  if (playMatch) return playMatch[1];
+
+  const referer = req.get("referer") || "";
+  const refMatch = referer.match(/\/play\/([a-z0-9-]+)\//);
+  if (refMatch) return refMatch[1];
+
+  const cookieHeader = req.get("cookie") || "";
+  const cookieMatch = cookieHeader.match(/(?:^|;\s*)webxdc_slug=([a-z0-9-]+)/);
+  if (cookieMatch) return cookieMatch[1];
+
+  return null;
+}
+
+// Fallback asset resolver for games using root-relative paths (/__mint__/..., /assets/...)
 app.use((req, res, next) => {
-  if (req.method !== "GET" || req.path.startsWith("/api/")) {
+  if (req.method !== "GET" || req.path === "/" || req.path.startsWith("/api/")) {
     return next();
   }
 
-  let slug = null;
-  let relPath = req.path.replace(/^\/+/, "");
-
-  const playMatch = req.path.match(/^\/play\/([a-z0-9-]+)\/(.+)$/);
-  if (playMatch) {
-    slug = playMatch[1];
-    relPath = playMatch[2];
-  } else {
-    const referer = req.get("referer") || "";
-    const refMatch = referer.match(/\/play\/([a-z0-9-]+)\//);
-    if (refMatch) slug = refMatch[1];
-  }
-
+  const slug = getSlugFromRequest(req);
   if (slug) {
+    const playPrefix = `/play/${slug}/`;
+    const relPath = req.path.startsWith(playPrefix)
+      ? req.path.slice(playPrefix.length)
+      : req.path.replace(/^\/+/, "");
+
     const gameRoot = path.resolve(GAMES_DIR, slug);
     for (const candidateRel of [relPath, path.join("__mint__", relPath)]) {
       const candidate = path.resolve(gameRoot, candidateRel);
-      if (candidate.startsWith(gameRoot + path.sep) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      if (
+        candidate.startsWith(gameRoot + path.sep) &&
+        fs.existsSync(candidate) &&
+        fs.statSync(candidate).isFile()
+      ) {
         return res.sendFile(candidate);
       }
     }
@@ -294,6 +307,11 @@ app.get("/", (req, res) => {
   if (typeof startParam === "string" && startParam.includes("__")) {
     const [, slug] = startParam.split("__");
     if (slug && /^[a-z0-9-]+$/.test(slug)) {
+      res.cookie("webxdc_slug", slug, {
+        path: "/",
+        sameSite: "none",
+        secure: true,
+      });
       return res.redirect(
         `/play/${slug}/index.html?session=${encodeURIComponent(startParam)}`
       );
