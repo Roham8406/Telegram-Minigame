@@ -18,12 +18,12 @@ const {
   MINI_APP_SHORT_NAME = "play",
   TELEGRAM_PROXY_URL = "https://api.telegram.org",
   ADMIN_IDS = "",
-  ADMIN_PASSWORD_HASH = "4b956f32d9c2046186a850e5593691f7b71a209bc29285b3780f682366466d5e",
+  ADMIN_PASSWORD_HASH,
   PORT = 3000,
 } = process.env;
 
-if (!BOT_TOKEN || !BOT_USERNAME) {
-  throw new Error("BOT_TOKEN and BOT_USERNAME must be set in .env");
+if (!BOT_TOKEN || !BOT_USERNAME || !ADMIN_PASSWORD_HASH) {
+  throw new Error("BOT_TOKEN, BOT_USERNAME, and ADMIN_PASSWORD_HASH must be set in .env");
 }
 
 const CLEAN_BOT_USERNAME = BOT_USERNAME.replace(/^@+/, "").trim();
