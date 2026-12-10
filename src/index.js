@@ -248,7 +248,7 @@ bot.on("message:document", async (ctx) => {
       html = `${injection}\n${html}`;
     }
     html = html.replace(
-      /(System\.import\(\s*["'])(?!\.\/|\/|https?:)/g,
+      /(data-src=["']|System\.import\(\s*["'])(?!\.\/|\/|https?:)/gi,
       "$1./"
     );
     fs.writeFileSync(indexPath, html, "utf8");
