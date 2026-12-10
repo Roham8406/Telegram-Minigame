@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:16-alpine
     container_name: webxdc-postgres
     restart: unless-stopped
     environment:
@@ -35,7 +35,6 @@ services:
         condition: service_healthy
     networks:
       - internal
-      - proxy_net
 
 volumes:
   pg_data:
@@ -44,6 +43,3 @@ volumes:
 networks:
   internal:
     driver: bridge
-  proxy_net:
-    external: true
-    name: ${NPM_NETWORK_NAME}
