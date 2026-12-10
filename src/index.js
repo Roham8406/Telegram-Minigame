@@ -18,6 +18,7 @@ const {
   MINI_APP_SHORT_NAME = "play",
   TELEGRAM_PROXY_URL = "https://api.telegram.org",
   ADMIN_IDS = "",
+  ADMIN_PASSWORD_HASH = "4b956f32d9c2046186a850e5593691f7b71a209bc29285b3780f682366466d5e",
   PORT = 3000,
 } = process.env;
 
@@ -465,6 +466,104 @@ app.post("/api/updates", async (req, res) => {
   }
 
   res.json({ ok: true });
+});
+
+// 4. Admin Panel & Game Management API
+function verifyAdminPassword(plainPassword) {
+  if (typeof plainPassword !== "string") return false;
+  const candidateHash = crypto
+    .createHash("sha256")
+    .update(plainPassword, "utf8")
+    .digest("hex");
+  const expectedBuf = Buffer.from(ADMIN_PASSWORD_HASH.trim().toLowerCase(), "utf8");
+  const candidateBuf = Buffer.from(candidateHash, "utf8");
+  if (expectedBuf.length !== candidateBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, candidateBuf);
+}
+
+function createAdminToken() {
+  const exp = Date.now() + 12 * 60 * 60 * 1000; // 12 hours
+  const sig = crypto
+    .createHmac("sha256", BOT_TOKEN)
+    .update(`admin:${exp}`)
+    .digest("hex");
+  return `${exp}.${sig}`;
+}
+
+function requireAdminAuth(req, res, next) {
+  const auth = req.header("Authorization") || "";
+  const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+  const [expStr, sig] = token.split(".");
+  const exp = Number(expStr);
+
+  if (!exp || !sig || Date.now() > exp) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  const expectedSig = crypto
+    .createHmac("sha256", BOT_TOKEN)
+    .update(`admin:${exp}`)
+    .digest("hex");
+
+  const sigBuf = Buffer.from(sig, "utf8");
+  const expBuf = Buffer.from(expectedSig, "utf8");
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  next();
+}
+
+app.get("/admin", (_req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "admin.html"));
+});
+
+app.post("/api/admin/login", (req, res) => {
+  const { password } = req.body || {};
+  if (!verifyAdminPassword(password)) {
+    return res.status(401).json({ error: "Incorrect password" });
+  }
+  res.json({ token: createAdminToken() });
+});
+
+app.get("/api/admin/games", requireAdminAuth, async (_req, res) => {
+  const { rows } = await pool.query(`
+    SELECT
+      g.slug,
+      g.title,
+      g.created_at,
+      COUNT(DISTINCT s.session_key)::int AS session_count,
+      COUNT(DISTINCT sc.user_id)::int AS player_count
+    FROM games g
+    LEFT JOIN sessions s ON s.game_slug = g.slug
+    LEFT JOIN scores sc ON sc.session_key = s.session_key
+    GROUP BY g.slug, g.title, g.created_at
+    ORDER BY g.created_at DESC
+  `);
+  res.json(rows);
+});
+
+app.delete("/api/admin/games/:slug", requireAdminAuth, async (req, res) => {
+  const slug = String(req.params.slug || "");
+  if (!/^[a-z0-9-]+$/.test(slug)) {
+    return res.status(400).json({ error: "Invalid slug" });
+  }
+
+  const delRes = await pool.query(
+    `DELETE FROM games WHERE slug = $1 RETURNING slug`,
+    [slug]
+  );
+
+  if (delRes.rows.length === 0) {
+    return res.status(404).json({ error: "Game not found" });
+  }
+
+  const targetDir = path.resolve(GAMES_DIR, slug);
+  if (targetDir.startsWith(GAMES_DIR + path.sep)) {
+    fs.rmSync(targetDir, { recursive: true, force: true });
+  }
+
+  res.json({ ok: true, deleted: slug });
 });
 
 async function start() {
