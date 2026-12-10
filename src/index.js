@@ -247,6 +247,10 @@ bot.on("message:document", async (ctx) => {
     } else {
       html = `${injection}\n${html}`;
     }
+    html = html.replace(
+      /(System\.import\(\s*["'])(?!\.\/|\/|https?:)/g,
+      "$1./"
+    );
     fs.writeFileSync(indexPath, html, "utf8");
 
     const chatId = ctx.chat.id;
