@@ -46,6 +46,9 @@ const app = express();
 app.use(express.json({ limit: "2mb" }));
 app.use(express.static(PUBLIC_DIR));
 app.use("/play", express.static(GAMES_DIR));
+app.get(["/webxdc.js", "/play/:slug/webxdc.js"], (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "telegram-webxdc-shim.js"));
+});
 
 function getSlugFromRequest(req) {
   const playMatch = req.path.match(/^\/play\/([a-z0-9-]+)\//);
@@ -225,10 +228,16 @@ bot.on("message:document", async (ctx) => {
     }
 
     let html = fs.readFileSync(indexPath, "utf8");
-    html = html.replace(/(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js)/g, '$1="');
 
+    html = html.replace(/\s+crossorigin(?:=["'][^"']*["'])?/gi, "");
+    const hasRootRelative = /(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/i.test(html);
+    if (hasRootRelative) {
+      html = html.replace(/(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/gi, '$1="');
+    }
+
+    const baseTag = hasRootRelative ? `<base href="/play/${slug}/">` : "";
     const injection = `
-      <base href="/play/${slug}/">
+      ${baseTag}
       <script src="https://telegram.org/js/telegram-web-app.js"></script>
       <script src="/telegram-webxdc-shim.js"></script>
     `;
