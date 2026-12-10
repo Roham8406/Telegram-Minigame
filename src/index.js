@@ -395,26 +395,72 @@ app.post("/api/updates", async (req, res) => {
   );
 
   if (typeof score === "number" && !Number.isNaN(score)) {
-    const upsertRes = await pool.query(
-      `INSERT INTO scores (session_key, user_id, user_name, score)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (session_key, user_id)
-       DO UPDATE SET
-         score = GREATEST(scores.score, EXCLUDED.score),
-         user_name = EXCLUDED.user_name,
-         updated_at = NOW()
-       RETURNING score`,
-      [sessionKey, userId, userName, score]
+    const prevStatsRes = await pool.query(
+      `SELECT
+         (SELECT MAX(score) FROM scores WHERE session_key = $1) AS session_best,
+         (SELECT score FROM scores WHERE session_key = $1 AND user_id = $2) AS personal_best`,
+      [sessionKey, userId]
     );
 
-    if (upsertRes.rows.length > 0 && session.message_id) {
-      const updatedText = await renderCardText(session.title, sessionKey);
+    const prevSessionBest =
+      prevStatsRes.rows[0].session_best !== null
+        ? Number(prevStatsRes.rows[0].session_best)
+        : null;
+    const prevPersonalBest =
+      prevStatsRes.rows[0].personal_best !== null
+        ? Number(prevStatsRes.rows[0].personal_best)
+        : null;
+
+    const isNewSessionRecord =
+      prevSessionBest === null || score > prevSessionBest;
+    const isNewPersonalRecord =
+      !isNewSessionRecord &&
+      prevPersonalBest !== null &&
+      score > prevPersonalBest;
+
+    if (isNewSessionRecord || isNewPersonalRecord) {
+      await pool.query(
+        `INSERT INTO scores (session_key, user_id, user_name, score)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (session_key, user_id)
+         DO UPDATE SET
+           score = GREATEST(scores.score, EXCLUDED.score),
+           user_name = EXCLUDED.user_name,
+           updated_at = NOW()`,
+        [sessionKey, userId, userName, score]
+      );
+
+      if (session.message_id) {
+        const updatedText = await renderCardText(session.title, sessionKey);
+        bot.api
+          .editMessageText(
+            session.chat_id,
+            Number(session.message_id),
+            updatedText,
+            {
+              parse_mode: "HTML",
+              reply_markup: buildPlayKeyboard(sessionKey),
+            }
+          )
+          .catch(() => {});
+      }
+
+      const safeUser = escapeHtml(userName);
+      const safeTitle = escapeHtml(session.title);
+      const announcement = isNewSessionRecord
+        ? `👑 <b>New Group Record!</b>\n<b>${safeUser}</b> just set the top score in <b>${safeTitle}</b>: <b>${score}</b>!`
+        : `🔥 <b>New Personal Best!</b>\n<b>${safeUser}</b> beat their previous record (${prevPersonalBest}) in <b>${safeTitle}</b> with <b>${score}</b>!`;
+
       bot.api
-        .editMessageText(session.chat_id, Number(session.message_id), updatedText, {
+        .sendMessage(session.chat_id, announcement, {
           parse_mode: "HTML",
-          reply_markup: buildPlayKeyboard(sessionKey),
+          reply_parameters: session.message_id
+            ? { message_id: Number(session.message_id) }
+            : undefined,
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.error("Failed to send record announcement:", err);
+        });
     }
   }
 
