@@ -174,6 +174,108 @@ function buildPlayKeyboard(sessionKey) {
   return new InlineKeyboard().url("🕹 Play Game", directLink);
 }
 
+const PB_MODES = {
+  off: {
+    label: "Off (No personal best announcements)",
+    short: "Off",
+  },
+  always: {
+    label: "Always (Every personal best)",
+    short: "Always",
+  },
+  top_quarter: {
+    label: "Top 25% Only (First winning quarter)",
+    short: "Top 25%",
+  },
+  rank_change: {
+    label: "Rank Up Only (Only when rank improves)",
+    short: "Rank Up",
+  },
+  rank_and_quarter: {
+    label: "Rank Up + Top 25% (Both required)",
+    short: "Rank Up + Top 25%",
+  },
+};
+
+async function getChatPbMode(chatId) {
+  const { rows } = await pool.query(
+    `SELECT pb_mode FROM chat_settings WHERE chat_id = $1`,
+    [chatId]
+  );
+  const mode = rows[0]?.pb_mode;
+  return PB_MODES[mode] ? mode : "always";
+}
+
+async function setChatPbMode(chatId, mode) {
+  if (!PB_MODES[mode]) throw new Error("Invalid pb_mode");
+  await pool.query(
+    `INSERT INTO chat_settings (chat_id, pb_mode, updated_at)
+     VALUES ($1, $2, NOW())
+     ON CONFLICT (chat_id)
+     DO UPDATE SET pb_mode = EXCLUDED.pb_mode, updated_at = NOW()`,
+    [chatId, mode]
+  );
+}
+
+async function canConfigureGroup(ctx) {
+  const userId = ctx.from?.id;
+  if (!userId) return false;
+  if (ALLOWED_ADMINS.has(userId)) return true;
+  if (ctx.chat?.type === "private") return true;
+  try {
+    const member = await ctx.getChatMember(userId);
+    return member.status === "creator" || member.status === "administrator";
+  } catch {
+    return false;
+  }
+}
+
+function buildPbModeKeyboard(activeMode) {
+  const kb = new InlineKeyboard();
+  for (const [key, meta] of Object.entries(PB_MODES)) {
+    const prefix = key === activeMode ? "✅ " : "";
+    kb.text(`${prefix}${meta.short}`, `pbmode:${key}`).row();
+  }
+  return kb;
+}
+
+bot.command("pbmode", async (ctx) => {
+  if (!(await canConfigureGroup(ctx))) {
+    return ctx.reply("⛔ Only the group owner or admins can change personal best settings.");
+  }
+  const current = await getChatPbMode(ctx.chat.id);
+  await ctx.reply(
+    `⚙️ <b>Personal Best Announcement Mode</b>\nCurrent: <b>${PB_MODES[current].label}</b>\n\nChoose when 🔥 Personal Best messages should be sent in this group:`,
+    {
+      parse_mode: "HTML",
+      reply_markup: buildPbModeKeyboard(current),
+    }
+  );
+});
+
+bot.callbackQuery(/^pbmode:([a-z_]+)$/, async (ctx) => {
+  const mode = ctx.match[1];
+  if (!PB_MODES[mode]) {
+    return ctx.answerCallbackQuery({ text: "Invalid option.", show_alert: true });
+  }
+  if (!(await canConfigureGroup(ctx))) {
+    return ctx.answerCallbackQuery({
+      text: "Only the group owner or admins can change this setting.",
+      show_alert: true,
+    });
+  }
+
+  await setChatPbMode(ctx.chat.id, mode);
+  await ctx.answerCallbackQuery({ text: `Set to: ${PB_MODES[mode].short}` });
+  await ctx.editMessageText(
+    `⚙️ <b>Personal Best Announcement Mode</b>\nCurrent: <b>${PB_MODES[mode].label}</b>\n\nChoose when 🔥 Personal Best messages should be sent in this group:`,
+    {
+      parse_mode: "HTML",
+      reply_markup: buildPbModeKeyboard(mode),
+    }
+  ).catch(() => {});
+});
+
 async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt = 1) {
   try {
     await bot.api.sendMessage(chatId, text, {
@@ -426,20 +528,27 @@ app.post("/api/updates", async (req, res) => {
     const prevStatsRes = await pool.query(
       `SELECT
          (SELECT MAX(score) FROM scores WHERE session_key = $1) AS session_best,
-         (SELECT score FROM scores WHERE session_key = $1 AND user_id = $2) AS personal_best`,
+         (SELECT score FROM scores WHERE session_key = $1 AND user_id = $2) AS personal_best,
+         (SELECT COUNT(*)::int FROM scores WHERE session_key = $1) AS total_players,
+         (
+           SELECT 1 + COUNT(*)::int
+           FROM scores
+           WHERE session_key = $1
+             AND score > COALESCE(
+               (SELECT score FROM scores WHERE session_key = $1 AND user_id = $2),
+               -1
+             )
+         ) AS old_rank`,
       [sessionKey, userId]
     );
 
+    const row = prevStatsRes.rows[0];
     const prevSessionBest =
-      prevStatsRes.rows[0].session_best !== null
-        ? Number(prevStatsRes.rows[0].session_best)
-        : null;
+      row.session_best !== null ? Number(row.session_best) : null;
     const prevPersonalBest =
-      prevStatsRes.rows[0].personal_best !== null
-        ? Number(prevStatsRes.rows[0].personal_best)
-        : null;
-
+      row.personal_best !== null ? Number(row.personal_best) : null;
     const isNewPlayer = prevPersonalBest === null;
+
     const isNewSessionRecord =
       prevSessionBest === null || score > prevSessionBest;
     const isNewPersonalRecord =
@@ -467,20 +576,48 @@ app.post("/api/updates", async (req, res) => {
       );
     }
 
-    if (isNewPlayer || isNewSessionRecord || isNewPersonalRecord) {
+    if (isNewSessionRecord) {
       const safeUser = escapeHtml(userName);
       const safeTitle = escapeHtml(session.title);
-      let announcement;
-
-      if (isNewSessionRecord) {
-        announcement = `👑 <b>New Group Record!</b>\n<b>${safeUser}</b> just set the top score in <b>${safeTitle}</b>: <b>${score}</b>!`;
-      } else if (isNewPersonalRecord) {
-        announcement = `🔥 <b>New Personal Best!</b>\n<b>${safeUser}</b> beat their previous record (${prevPersonalBest}) in <b>${safeTitle}</b> with <b>${score}</b>!`;
-      } else {
-        announcement = `🎯 <b>New Score!</b>\n<b>${safeUser}</b> joined the board in <b>${safeTitle}</b> with <b>${score}</b>!`;
-      }
-
+      const announcement = `👑 <b>New Group Record!</b>\n<b>${safeUser}</b> just set the top score in <b>${safeTitle}</b>: <b>${score}</b>!`;
       sendAnnouncementWithRetry(session.chat_id, announcement, session.message_id);
+    } else if (isNewPersonalRecord) {
+      const pbMode = await getChatPbMode(session.chat_id);
+
+      if (pbMode !== "off") {
+        const postRankRes = await pool.query(
+          `SELECT
+             COUNT(*)::int AS total_players,
+             (1 + COUNT(*) FILTER (WHERE score > $3))::int AS new_rank
+           FROM scores
+           WHERE session_key = $1`,
+          [sessionKey, userId, score]
+        );
+
+        const totalPlayers = postRankRes.rows[0].total_players;
+        const newRank = postRankRes.rows[0].new_rank;
+        const oldRank = row.old_rank;
+
+        const quarterCutoff = Math.max(1, Math.ceil(totalPlayers / 4));
+        const inFirstQuarter = newRank <= quarterCutoff;
+        const rankImproved = newRank < oldRank;
+
+        let shouldAnnounce = false;
+        if (pbMode === "always") shouldAnnounce = true;
+        else if (pbMode === "top_quarter") shouldAnnounce = inFirstQuarter;
+        else if (pbMode === "rank_change") shouldAnnounce = rankImproved;
+        else if (pbMode === "rank_and_quarter") {
+          shouldAnnounce = rankImproved && inFirstQuarter;
+        }
+
+        if (shouldAnnounce) {
+          const safeUser = escapeHtml(userName);
+          const safeTitle = escapeHtml(session.title);
+          const rankNote = rankImproved ? ` (Rank #${oldRank} → #${newRank})` : ` (Rank #${newRank})`;
+          const announcement = `🔥 <b>New Personal Best!</b>\n<b>${safeUser}</b> beat their previous record (${prevPersonalBest}) in <b>${safeTitle}</b> with <b>${score}</b>${rankNote}!`;
+          sendAnnouncementWithRetry(session.chat_id, announcement, session.message_id);
+        }
+      }
     }
   }
 
@@ -752,4 +889,29 @@ app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
     const desc = String(err?.description || err?.message || err);
     res.status(502).json({ error: `Telegram API error: ${desc}` });
   }
+});
+
+app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
+  const { rows } = await pool.query(`
+    SELECT
+      s.chat_id::text AS chat_id,
+      COALESCE(cs.pb_mode, 'always') AS pb_mode,
+      COUNT(DISTINCT s.session_key)::int AS session_count,
+      MAX(s.created_at) AS last_active
+    FROM sessions s
+    LEFT JOIN chat_settings cs ON cs.chat_id = s.chat_id
+    GROUP BY s.chat_id, cs.pb_mode
+    ORDER BY last_active DESC
+  `);
+  res.json(rows);
+});
+
+app.post("/api/admin/chats/:chatId/pbmode", requireAdminAuth, async (req, res) => {
+  const chatId = String(req.params.chatId || "").trim();
+  const mode = String(req.body?.mode || "").trim();
+  if (!/^-?\d+$/.test(chatId) || !PB_MODES[mode]) {
+    return res.status(400).json({ error: "Invalid chatId or mode" });
+  }
+  await setChatPbMode(chatId, mode);
+  res.json({ ok: true, chatId, mode });
 });

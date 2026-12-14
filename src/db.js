@@ -43,5 +43,11 @@ export async function initDb() {
       updated_at TIMESTAMPTZ DEFAULT NOW(),
       PRIMARY KEY (session_key, user_id)
     );
+
+    CREATE TABLE IF NOT EXISTS chat_settings (
+      chat_id BIGINT PRIMARY KEY,
+      pb_mode TEXT NOT NULL DEFAULT 'always',
+      updated_at TIMESTAMPTZ DEFAULT NOW()
+    );
   `);
 }
