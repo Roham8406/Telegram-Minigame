@@ -628,3 +628,128 @@ function scheduleCardRefresh(chatId, messageId, title, sessionKey, delayMs = 150
 
   pendingCardUpdates.set(sessionKey, timer);
 }
+
+// List all recorded scores across sessions (for anti-cheat moderation)
+app.get("/api/admin/scores", requireAdminAuth, async (_req, res) => {
+  const { rows } = await pool.query(`
+    SELECT
+      sc.session_key,
+      sc.user_id::text AS user_id,
+      sc.user_name,
+      sc.score,
+      sc.updated_at,
+      s.chat_id::text AS chat_id,
+      s.message_id::text AS message_id,
+      g.title AS game_title
+    FROM scores sc
+    JOIN sessions s ON s.session_key = sc.session_key
+    JOIN games g ON g.slug = s.game_slug
+    ORDER BY sc.updated_at DESC
+    LIMIT 200
+  `);
+  res.json(rows);
+});
+
+// Delete a cheated score record and refresh the Telegram leaderboard card
+app.delete("/api/admin/scores/:sessionKey/:userId", requireAdminAuth, async (req, res) => {
+  const sessionKey = String(req.params.sessionKey || "");
+  const userId = String(req.params.userId || "");
+
+  if (!/^[a-z0-9_-]+$/i.test(sessionKey) || !/^\d+$/.test(userId)) {
+    return res.status(400).json({ error: "Invalid sessionKey or userId" });
+  }
+
+  const sessionRes = await pool.query(
+    `SELECT s.chat_id, s.message_id, g.title
+     FROM sessions s
+     JOIN games g ON g.slug = s.game_slug
+     WHERE s.session_key = $1`,
+    [sessionKey]
+  );
+
+  if (sessionRes.rows.length === 0) {
+    return res.status(404).json({ error: "Session not found" });
+  }
+
+  const delRes = await pool.query(
+    `DELETE FROM scores WHERE session_key = $1 AND user_id = $2 RETURNING user_name`,
+    [sessionKey, userId]
+  );
+
+  if (delRes.rows.length === 0) {
+    return res.status(404).json({ error: "Score record not found" });
+  }
+
+  // Also remove that user's updates in this session so the in-game scoreboard stays clean
+  await pool.query(
+    `DELETE FROM updates WHERE session_key = $1 AND sender_id = $2`,
+    [sessionKey, userId]
+  );
+
+  const session = sessionRes.rows[0];
+  let telegramUpdated = false;
+
+  if (session.message_id) {
+    try {
+      const updatedText = await renderCardText(session.title, sessionKey);
+      await bot.api.editMessageText(
+        session.chat_id,
+        Number(session.message_id),
+        updatedText,
+        {
+          parse_mode: "HTML",
+          reply_markup: buildPlayKeyboard(sessionKey),
+        }
+      );
+      telegramUpdated = true;
+    } catch (err) {
+      const desc = String(err?.description || err?.message || err);
+      if (!desc.includes("message is not modified")) {
+        console.error("Failed to update Telegram card after score deletion:", desc);
+      }
+    }
+  }
+
+  res.json({
+    ok: true,
+    deletedUser: delRes.rows[0].user_name,
+    telegramUpdated,
+  });
+});
+
+// List known group chats from sessions
+app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
+  const { rows } = await pool.query(`
+    SELECT
+      s.chat_id::text AS chat_id,
+      COUNT(DISTINCT s.session_key)::int AS session_count,
+      MAX(s.created_at) AS last_active
+    FROM sessions s
+    GROUP BY s.chat_id
+    ORDER BY last_active DESC
+  `);
+  res.json(rows);
+});
+
+// Send a message through the bot to a group chat
+app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
+  const chatId = String(req.body?.chatId || "").trim();
+  const text = String(req.body?.text || "").trim();
+
+  if (!/^-?\d+$/.test(chatId)) {
+    return res.status(400).json({ error: "Valid numeric chatId is required" });
+  }
+  if (!text) {
+    return res.status(400).json({ error: "Message text cannot be empty" });
+  }
+
+  try {
+    const sent = await bot.api.sendMessage(chatId, text, {
+      parse_mode: "HTML",
+    });
+    res.json({ ok: true, messageId: sent.message_id });
+  } catch (err) {
+    const desc = String(err?.description || err?.message || err);
+    res.status(502).json({ error: `Telegram API error: ${desc}` });
+  }
+});
