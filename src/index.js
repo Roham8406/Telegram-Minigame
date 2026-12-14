@@ -336,6 +336,7 @@ app.get("/", (req, res) => {
 
 // 3. webxdc State Sync & Score API
 app.get("/api/updates", async (req, res) => {
+  res.set("Cache-Control", "no-store");
   const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"));
   if (!tgUser) {
     return res.status(401).json({ error: "Invalid Telegram initData signature" });
@@ -412,6 +413,7 @@ app.post("/api/updates", async (req, res) => {
         ? Number(prevStatsRes.rows[0].personal_best)
         : null;
 
+    const isNewPlayer = prevPersonalBest === null;
     const isNewSessionRecord =
       prevSessionBest === null || score > prevSessionBest;
     const isNewPersonalRecord =
@@ -419,7 +421,7 @@ app.post("/api/updates", async (req, res) => {
       prevPersonalBest !== null &&
       score > prevPersonalBest;
 
-    if (isNewSessionRecord || isNewPersonalRecord) {
+    if (isNewPlayer || isNewSessionRecord || isNewPersonalRecord) {
       await pool.query(
         `INSERT INTO scores (session_key, user_id, user_name, score)
          VALUES ($1, $2, $3, $4)
@@ -431,21 +433,15 @@ app.post("/api/updates", async (req, res) => {
         [sessionKey, userId, userName, score]
       );
 
-      if (session.message_id) {
-        const updatedText = await renderCardText(session.title, sessionKey);
-        bot.api
-          .editMessageText(
-            session.chat_id,
-            Number(session.message_id),
-            updatedText,
-            {
-              parse_mode: "HTML",
-              reply_markup: buildPlayKeyboard(sessionKey),
-            }
-          )
-          .catch(() => {});
-      }
+      scheduleCardRefresh(
+        session.chat_id,
+        session.message_id,
+        session.title,
+        sessionKey
+      );
+    }
 
+    if (isNewSessionRecord || isNewPersonalRecord) {
       const safeUser = escapeHtml(userName);
       const safeTitle = escapeHtml(session.title);
       const announcement = isNewSessionRecord
@@ -576,3 +572,36 @@ async function start() {
 }
 
 start();
+
+const pendingCardUpdates = new Map();
+
+function scheduleCardRefresh(chatId, messageId, title, sessionKey, delayMs = 1500) {
+  if (!messageId) return;
+  if (pendingCardUpdates.has(sessionKey)) {
+    clearTimeout(pendingCardUpdates.get(sessionKey));
+  }
+
+  const timer = setTimeout(async () => {
+    pendingCardUpdates.delete(sessionKey);
+    try {
+      const updatedText = await renderCardText(title, sessionKey);
+      await bot.api.editMessageText(chatId, Number(messageId), updatedText, {
+        parse_mode: "HTML",
+        reply_markup: buildPlayKeyboard(sessionKey),
+      });
+    } catch (err) {
+      const desc = String(err?.description || err?.message || err);
+      if (desc.includes("message is not modified")) return;
+
+      const retryMatch = desc.match(/retry after (\d+)/i);
+      if (retryMatch) {
+        const waitMs = (Number(retryMatch[1]) + 1) * 1000;
+        scheduleCardRefresh(chatId, messageId, title, sessionKey, waitMs);
+      } else {
+        console.error(`Failed to edit leaderboard card (${sessionKey}):`, desc);
+      }
+    }
+  }, delayMs);
+
+  pendingCardUpdates.set(sessionKey, timer);
+}
