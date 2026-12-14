@@ -174,6 +174,32 @@ function buildPlayKeyboard(sessionKey) {
   return new InlineKeyboard().url("🕹 Play Game", directLink);
 }
 
+async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt = 1) {
+  try {
+    await bot.api.sendMessage(chatId, text, {
+      parse_mode: "HTML",
+      reply_parameters: replyToMessageId
+        ? { message_id: Number(replyToMessageId) }
+        : undefined,
+    });
+  } catch (err) {
+    const desc = String(err?.description || err?.message || err);
+    // If the replied-to message was deleted/unreplyable, resend without reply_parameters
+    if (replyToMessageId && desc.toLowerCase().includes("message to be replied not found")) {
+      return sendAnnouncementWithRetry(chatId, text, null, attempt);
+    }
+    if (attempt < 3) {
+      const retryMatch = desc.match(/retry after (\d+)/i);
+      const waitMs = retryMatch ? (Number(retryMatch[1]) + 1) * 1000 : attempt * 1500;
+      setTimeout(() => {
+        sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt + 1);
+      }, waitMs);
+    } else {
+      console.error(`Failed to send announcement after 3 attempts (chat=${chatId}):`, desc);
+    }
+  }
+}
+
 // 1. Handle .xdc document uploads (restricted to ALLOWED_ADMINS)
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
@@ -441,23 +467,20 @@ app.post("/api/updates", async (req, res) => {
       );
     }
 
-    if (isNewSessionRecord || isNewPersonalRecord) {
+    if (isNewPlayer || isNewSessionRecord || isNewPersonalRecord) {
       const safeUser = escapeHtml(userName);
       const safeTitle = escapeHtml(session.title);
-      const announcement = isNewSessionRecord
-        ? `👑 <b>New Group Record!</b>\n<b>${safeUser}</b> just set the top score in <b>${safeTitle}</b>: <b>${score}</b>!`
-        : `🔥 <b>New Personal Best!</b>\n<b>${safeUser}</b> beat their previous record (${prevPersonalBest}) in <b>${safeTitle}</b> with <b>${score}</b>!`;
+      let announcement;
 
-      bot.api
-        .sendMessage(session.chat_id, announcement, {
-          parse_mode: "HTML",
-          reply_parameters: session.message_id
-            ? { message_id: Number(session.message_id) }
-            : undefined,
-        })
-        .catch((err) => {
-          console.error("Failed to send record announcement:", err);
-        });
+      if (isNewSessionRecord) {
+        announcement = `👑 <b>New Group Record!</b>\n<b>${safeUser}</b> just set the top score in <b>${safeTitle}</b>: <b>${score}</b>!`;
+      } else if (isNewPersonalRecord) {
+        announcement = `🔥 <b>New Personal Best!</b>\n<b>${safeUser}</b> beat their previous record (${prevPersonalBest}) in <b>${safeTitle}</b> with <b>${score}</b>!`;
+      } else {
+        announcement = `🎯 <b>New Score!</b>\n<b>${safeUser}</b> joined the board in <b>${safeTitle}</b> with <b>${score}</b>!`;
+      }
+
+      sendAnnouncementWithRetry(session.chat_id, announcement, session.message_id);
     }
   }
 
