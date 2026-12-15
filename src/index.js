@@ -427,8 +427,7 @@ bot.command("leaderboard", async (ctx) => {
      FROM sessions s
      JOIN games g ON g.slug = s.game_slug
      WHERE s.chat_id = $1
-     ORDER BY s.created_at DESC
-     LIMIT 1`,
+     ORDER BY s.created_at ASC`,
     [ctx.chat.id]
   );
 
@@ -436,11 +435,19 @@ bot.command("leaderboard", async (ctx) => {
     return ctx.reply("No games have been uploaded to this group yet.");
   }
 
-  const text = await renderCardText(rows[0].title, rows[0].session_key);
-  await ctx.reply(text, {
-    parse_mode: "HTML",
-    reply_markup: buildPlayKeyboard(rows[0].session_key),
-  });
+  for (let i = 0; i < rows.length; i++) {
+    const { session_key, title } = rows[i];
+    const text = await renderCardText(title, session_key);
+    await ctx.reply(text, {
+      parse_mode: "HTML",
+      reply_markup: buildPlayKeyboard(session_key),
+    });
+
+    // Small pause between cards to avoid Telegram group message rate limits
+    if (i < rows.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
 });
 
 // 2. Mini App Entrypoint
