@@ -588,10 +588,10 @@ app.post("/api/updates", async (req, res) => {
         const postRankRes = await pool.query(
           `SELECT
              COUNT(*)::int AS total_players,
-             (1 + COUNT(*) FILTER (WHERE score > $3))::int AS new_rank
+             (1 + COUNT(*) FILTER (WHERE score > $2))::int AS new_rank
            FROM scores
            WHERE session_key = $1`,
-          [sessionKey, userId, score]
+          [sessionKey, score]
         );
 
         const totalPlayers = postRankRes.rows[0].total_players;
