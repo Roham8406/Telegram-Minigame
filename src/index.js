@@ -36,10 +36,16 @@ const ALLOWED_ADMINS = new Set(
     .filter((id) => Number.isInteger(id) && id > 0)
 );
 
+console.log("[init] TELEGRAM_API_BASE:", TELEGRAM_API_BASE);
+
 const bot = new Bot(BOT_TOKEN, {
   client: {
     apiRoot: TELEGRAM_API_BASE,
   },
+});
+
+bot.catch((err) => {
+  console.error("[bot.catch] error:", err?.error || err);
 });
 
 const app = express();
@@ -305,23 +311,37 @@ async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt
 // 1. Handle .xdc document uploads (restricted to ALLOWED_ADMINS)
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
-  if (!doc.file_name || !doc.file_name.toLowerCase().endsWith(".xdc")) return;
+  console.log("[xdc] received document:", doc.file_name, "size:", doc.file_size, "from:", ctx.from?.id, "chat:", ctx.chat?.id);
+  if (!doc.file_name || !doc.file_name.toLowerCase().endsWith(".xdc")) {
+    console.log("[xdc] skipped non-.xdc document:", doc.file_name);
+    return;
+  }
 
   const senderId = ctx.from?.id;
   if (!senderId || !ALLOWED_ADMINS.has(senderId)) {
+    console.log("[xdc] rejected non-admin sender:", senderId);
     return ctx.reply("⛔ Only configured bot admins can upload new .xdc games.");
   }
 
   const statusMsg = await ctx.reply("⏳ Unpacking Delta Chat game (.xdc)...");
+  console.log("[xdc] status message sent, id:", statusMsg.message_id);
 
   try {
+    console.log("[xdc] calling ctx.getFile()...");
     const file = await ctx.getFile();
+    console.log("[xdc] getFile succeeded, file_path:", file.file_path);
+
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
+    console.log("[xdc] fetching file from:", `${TELEGRAM_API_BASE}/file/bot<REDACTED>/${file.file_path}`);
     const response = await fetch(fileUrl);
+    console.log("[xdc] fetch response status:", response.status, response.statusText);
     if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
 
+    console.log("[xdc] reading response arrayBuffer...");
     const buffer = Buffer.from(await response.arrayBuffer());
+    console.log("[xdc] buffer ready, bytes:", buffer.length, "creating AdmZip...");
     const zip = new AdmZip(buffer);
+    console.log("[xdc] AdmZip created, entries:", zip.getEntries().length);
 
     let title = doc.file_name.replace(/\.xdc$/i, "");
     const manifestEntry = zip.getEntry("manifest.toml");
@@ -348,14 +368,18 @@ bot.on("message:document", async (ctx) => {
       }
     }
 
+    console.log("[xdc] creating targetDir:", targetDir);
     fs.mkdirSync(targetDir, { recursive: true });
+    console.log("[xdc] calling zip.extractAllTo...");
     zip.extractAllTo(targetDir, true);
+    console.log("[xdc] zip.extractAllTo finished");
 
     const indexPath = path.join(targetDir, "index.html");
     if (!fs.existsSync(indexPath)) {
       throw new Error("Invalid .xdc archive: missing index.html");
     }
 
+    console.log("[xdc] rewriting index.html...");
     let html = fs.readFileSync(indexPath, "utf8");
 
     html = html.replace(/\s+crossorigin(?:=["'][^"']*["'])?/gi, "");
@@ -381,11 +405,13 @@ bot.on("message:document", async (ctx) => {
       "$1./"
     );
     fs.writeFileSync(indexPath, html, "utf8");
+    console.log("[xdc] index.html written");
 
     const chatId = ctx.chat.id;
     const safeChatId = String(chatId).replace("-", "m");
     const sessionKey = `${safeChatId}__${slug}`;
 
+    console.log("[xdc] inserting game and session into DB:", slug, sessionKey);
     await pool.query(
       `INSERT INTO games (slug, title) VALUES ($1, $2)`,
       [slug, title]
@@ -395,6 +421,7 @@ bot.on("message:document", async (ctx) => {
       [sessionKey, chatId, slug]
     );
 
+    console.log("[xdc] rendering card and editing message...");
     const cardText = await renderCardText(title, sessionKey);
     const sentCard = await ctx.api.editMessageText(
       chatId,
@@ -410,6 +437,7 @@ bot.on("message:document", async (ctx) => {
       `UPDATE sessions SET message_id = $1 WHERE session_key = $2`,
       [sentCard.message_id, sessionKey]
     );
+    console.log("[xdc] completed successfully:", slug);
   } catch (err) {
     console.error("Error processing .xdc:", err);
     await ctx.api.editMessageText(
@@ -730,11 +758,14 @@ app.delete("/api/admin/games/:slug", requireAdminAuth, async (req, res) => {
 });
 
 async function start() {
+  console.log("[start] initializing DB...");
   await initDb();
+  console.log("[start] DB initialized");
   console.log(`Bot: @${CLEAN_BOT_USERNAME} | App: ${CLEAN_SHORT_NAME || "(main)"} | Admins: ${ALLOWED_ADMINS.size}`);
   app.listen(PORT, () => {
     console.log(`webxdc bridge listening on port ${PORT}`);
   });
+  console.log("[start] calling bot.start()...");
   bot.start();
 }
 
