@@ -104,6 +104,13 @@ const WEBHOOK_SECRET = crypto
 if (CLEAN_PUBLIC_URL) {
   app.post(
     WEBHOOK_PATH,
+    express.json({ limit: "2mb" }),
+    (req, res, next) => {
+      if (!req.body || typeof req.body !== "object" || typeof req.body.update_id !== "number") {
+        return res.status(200).json({ ok: true });
+      }
+      next();
+    },
     webhookCallback(bot, "express", "return", 30000, WEBHOOK_SECRET)
   );
 }
