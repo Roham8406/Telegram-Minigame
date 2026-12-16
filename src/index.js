@@ -429,8 +429,9 @@ bot.on("message:document", async (ctx) => {
       [sessionKey, chatId, slug]
     );
 
-    console.log("[xdc] rendering card and editing message...");
+    console.log("[xdc] rendering card text...");
     const cardText = await renderCardText(title, sessionKey);
+    console.log("[xdc] calling editMessageText...");
     const sentCard = await ctx.api.editMessageText(
       chatId,
       statusMsg.message_id,
