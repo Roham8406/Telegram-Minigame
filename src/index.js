@@ -432,10 +432,14 @@ bot.on("message:document", async (ctx) => {
   const statusMsg = await ctx.reply("⏳ Unpacking Delta Chat game (.xdc)...");
 
   try {
+    console.log(`[xdc] start ${doc.file_name} (${doc.file_size || "?"} bytes) in chat ${ctx.chat.id}`);
     const file = await ctx.getFile();
+    console.log(`[xdc] got file_path: ${file.file_path}`);
+
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
     const response = await fetchWithRetry(fileUrl);
-    if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
+    console.log(`[xdc] downloaded ${doc.file_name}, unpacking...`);
+if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
 
     const buffer = Buffer.from(await response.arrayBuffer());
     const zip = new AdmZip(buffer);
