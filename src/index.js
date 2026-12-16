@@ -350,16 +350,63 @@ bot.on("message:document", async (ctx) => {
 
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
     console.log("[xdc] fetching file from:", `${TELEGRAM_API_BASE}/file/bot<REDACTED>/${file.file_path}`);
+        const controller = new AbortController();
+    let idleTimer = setTimeout(
+      () => controller.abort(new Error("Download stalled (no data for 15s)")),
+      15000
+    );
+    const resetIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(
+        () => controller.abort(new Error("Download stalled (no data for 15s)")),
+        15000
+      );
+    };
+
     const response = await fetch(fileUrl, {
       headers: { Connection: "close" },
-      signal: AbortSignal.timeout(20000),
+      signal: controller.signal,
     });
     console.log("[xdc] fetch response status:", response.status, response.statusText);
-    if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
+    if (!response.ok) {
+      clearTimeout(idleTimer);
+      throw new Error("Failed to download .xdc from Telegram");
+    }
 
-    console.log("[xdc] reading response arrayBuffer...");
-    const buffer = Buffer.from(await response.arrayBuffer());
-    console.log("[xdc] buffer ready, bytes:", buffer.length, "creating AdmZip...");
+    const expectedBytes = Number(response.headers.get("content-length")) || doc.file_size || 0;
+    const isLargeFile = expectedBytes > 1024 * 1024;
+    const startedAt = Date.now();
+
+    console.log("[xdc] reading response stream...");
+    const chunks = [];
+    let totalBytes = 0;
+
+    const progressTimer = setInterval(() => {
+      if (!isLargeFile && totalBytes <= 1024 * 1024) return;
+      const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
+      const mbDone = (totalBytes / (1024 * 1024)).toFixed(2);
+      const kbps = (totalBytes / 1024 / elapsedSec).toFixed(1);
+      if (expectedBytes > 0) {
+        const mbTotal = (expectedBytes / (1024 * 1024)).toFixed(2);
+        const pct = Math.min(100, (totalBytes / expectedBytes) * 100).toFixed(1);
+        console.log(`[xdc] progress ${doc.file_name}: ${mbDone}/${mbTotal} MB (${pct}%) @ ${kbps} KB/s`);
+      } else {
+        console.log(`[xdc] progress ${doc.file_name}: ${mbDone} MB @ ${kbps} KB/s`);
+      }
+    }, 10000);
+
+    try {
+      for await (const chunk of response.body) {
+        resetIdle();
+        chunks.push(chunk);
+        totalBytes += chunk.length;
+      }
+    } finally {
+      clearTimeout(idleTimer);
+      clearInterval(progressTimer);
+    }
+    const buffer = Buffer.concat(chunks, totalBytes);
+console.log("[xdc] buffer ready, bytes:", buffer.length, "creating AdmZip...");
     const zip = new AdmZip(buffer);
     console.log("[xdc] AdmZip created, entries:", zip.getEntries().length);
 
