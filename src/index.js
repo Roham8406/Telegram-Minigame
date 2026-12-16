@@ -44,14 +44,14 @@ const ALLOWED_ADMINS = new Set(
 const bot = new Bot(BOT_TOKEN, {
   client: {
     apiRoot: TELEGRAM_API_BASE,
-    timeoutSeconds: 20,
+    timeoutSeconds: 30,
     fetch: (url, init = {}) => {
       const headers = new Headers(init.headers || {});
       headers.set("Connection", "close");
       return fetch(url, {
         ...init,
         headers,
-        signal: init.signal || AbortSignal.timeout(45000),
+        signal: init.signal || AbortSignal.timeout(30000),
       });
     },
   },
@@ -94,13 +94,6 @@ bot.catch((err) => {
 
 const app = express();
 
-app.use(express.json({ limit: "2mb" }));
-app.use(express.static(PUBLIC_DIR));
-app.use("/play", express.static(GAMES_DIR));
-app.get(["/webxdc.js", "/play/:slug/webxdc.js"], (req, res) => {
-  res.sendFile(path.join(PUBLIC_DIR, "telegram-webxdc-shim.js"));
-});
-
 const WEBHOOK_PATH = "/api/telegram-webhook";
 const WEBHOOK_SECRET = crypto
   .createHash("sha256")
@@ -111,9 +104,16 @@ const WEBHOOK_SECRET = crypto
 if (CLEAN_PUBLIC_URL) {
   app.post(
     WEBHOOK_PATH,
-    webhookCallback(bot, "express", "return", 25000, WEBHOOK_SECRET)
+    webhookCallback(bot, "express", "return", 30000, WEBHOOK_SECRET)
   );
 }
+
+app.use(express.json({ limit: "2mb" }));
+app.use(express.static(PUBLIC_DIR));
+app.use("/play", express.static(GAMES_DIR));
+app.get(["/webxdc.js", "/play/:slug/webxdc.js"], (req, res) => {
+  res.sendFile(path.join(PUBLIC_DIR, "telegram-webxdc-shim.js"));
+});
 
 function getSlugFromRequest(req) {
   const playMatch = req.path.match(/^\/play\/([a-z0-9-]+)\//);
@@ -401,13 +401,13 @@ async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt
 }
 
 // 1. Handle .xdc document uploads (restricted to ALLOWED_ADMINS)
-async function fetchWithRetry(url, attempts = 3) {
+async function fetchWithRetry(url, attempts = 3, timeoutMs = 30000) {
   let lastErr;
   for (let i = 1; i <= attempts; i++) {
     try {
       const res = await fetch(url, {
         headers: { Connection: "close" },
-        signal: AbortSignal.timeout(60000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res;
@@ -418,6 +418,17 @@ async function fetchWithRetry(url, attempts = 3) {
     }
   }
   throw lastErr;
+}
+
+async function readArrayBufferWithTimeout(response, timeoutMs = 30000) {
+  const timer = setTimeout(() => {
+    response.body?.cancel?.().catch(() => {});
+  }, timeoutMs);
+  try {
+    return await response.arrayBuffer();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 bot.on("message:document", async (ctx) => {
@@ -437,10 +448,10 @@ bot.on("message:document", async (ctx) => {
     console.log(`[xdc] got file_path: ${file.file_path}`);
 
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
-    const response = await fetchWithRetry(fileUrl);
+    const response = await fetchWithRetry(fileUrl, 3, 30000);
     console.log(`[xdc] response headers ok, reading body...`);
 
-    const arrayBuf = await response.arrayBuffer();
+    const arrayBuf = await readArrayBufferWithTimeout(response, 30000);
     const buffer = Buffer.from(arrayBuf);
     console.log(`[xdc] buffered ${buffer.length} bytes, unzipping...`);
 
@@ -479,7 +490,7 @@ bot.on("message:document", async (ctx) => {
       throw new Error("Invalid .xdc archive: missing index.html");
     }
 
-        let html = fs.readFileSync(indexPath, "utf8");
+    let html = fs.readFileSync(indexPath, "utf8");
 
     html = html.replace(/\s+crossorigin(?:=["'][^"']*["'])?/gi, "");
     html = html.replace(
