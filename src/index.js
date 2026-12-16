@@ -775,7 +775,9 @@ async function start() {
     console.log(`webxdc bridge listening on port ${PORT}`);
   });
   console.log("[start] calling bot.start()...");
-  bot.start();
+  bot.start({
+    drop_pending_updates: true,
+  });
 }
 
 start();
