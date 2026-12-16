@@ -438,10 +438,12 @@ bot.on("message:document", async (ctx) => {
 
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
     const response = await fetchWithRetry(fileUrl);
-    console.log(`[xdc] downloaded ${doc.file_name}, unpacking...`);
-if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
+    console.log(`[xdc] response headers ok, reading body...`);
 
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const arrayBuf = await response.arrayBuffer();
+    const buffer = Buffer.from(arrayBuf);
+    console.log(`[xdc] buffered ${buffer.length} bytes, unzipping...`);
+
     const zip = new AdmZip(buffer);
 
     let title = doc.file_name.replace(/\.xdc$/i, "");
@@ -470,6 +472,7 @@ if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
 
     fs.mkdirSync(targetDir, { recursive: true });
     zip.extractAllTo(targetDir, true);
+    console.log(`[xdc] extracted to ${slug}, writing index.html...`);
 
     const indexPath = path.join(targetDir, "index.html");
     if (!fs.existsSync(indexPath)) {
