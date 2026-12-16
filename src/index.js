@@ -111,7 +111,7 @@ const WEBHOOK_SECRET = crypto
 if (CLEAN_PUBLIC_URL) {
   app.post(
     WEBHOOK_PATH,
-    webhookCallback(bot, "express", { secretToken: WEBHOOK_SECRET })
+    webhookCallback(bot, "express", "return", 25000, WEBHOOK_SECRET)
   );
 }
 
@@ -401,6 +401,25 @@ async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt
 }
 
 // 1. Handle .xdc document uploads (restricted to ALLOWED_ADMINS)
+async function fetchWithRetry(url, attempts = 3) {
+  let lastErr;
+  for (let i = 1; i <= attempts; i++) {
+    try {
+      const res = await fetch(url, {
+        headers: { Connection: "close" },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res;
+    } catch (err) {
+      lastErr = err;
+      if (i === attempts) break;
+      await new Promise((r) => setTimeout(r, i * 1000));
+    }
+  }
+  throw lastErr;
+}
+
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
   if (!doc.file_name || !doc.file_name.toLowerCase().endsWith(".xdc")) return;
@@ -415,7 +434,7 @@ bot.on("message:document", async (ctx) => {
   try {
     const file = await ctx.getFile();
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
-    const response = await fetch(fileUrl);
+    const response = await fetchWithRetry(fileUrl);
     if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
 
     const buffer = Buffer.from(await response.arrayBuffer());
@@ -453,12 +472,20 @@ bot.on("message:document", async (ctx) => {
       throw new Error("Invalid .xdc archive: missing index.html");
     }
 
-    let html = fs.readFileSync(indexPath, "utf8");
+        let html = fs.readFileSync(indexPath, "utf8");
 
     html = html.replace(/\s+crossorigin(?:=["'][^"']*["'])?/gi, "");
-    const hasRootRelative = /(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/i.test(html);
+    html = html.replace(
+      /<script\b[^>]*\bsrc=["'](?:\.\/|\/)?webxdc\.js["'][^>]*>\s*<\/script>/gi,
+      ""
+    );
+
+    const hasRootRelative = /(?:href|src|data-src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/i.test(html);
     if (hasRootRelative) {
-      html = html.replace(/(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/gi, '$1="');
+      html = html.replace(
+        /(href|src|data-src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/gi,
+        '$1="'
+      );
     }
 
     const baseTag = hasRootRelative ? `<base href="/play/${slug}/">` : "";
