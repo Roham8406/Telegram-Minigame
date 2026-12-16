@@ -51,7 +51,7 @@ const bot = new Bot(BOT_TOKEN, {
       return fetch(url, {
         ...init,
         headers,
-        signal: init.signal || AbortSignal.timeout(15000),
+        signal: init.signal || AbortSignal.timeout(45000),
       });
     },
   },
@@ -407,7 +407,7 @@ async function fetchWithRetry(url, attempts = 3) {
     try {
       const res = await fetch(url, {
         headers: { Connection: "close" },
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(60000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res;
@@ -523,6 +523,7 @@ if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
       [sessionKey, chatId, slug]
     );
 
+    console.log(`[xdc] extracted ${slug}, updating card...`);
     const cardText = await renderCardText(title, sessionKey);
     const sentCard = await ctx.api.editMessageText(
       chatId,
