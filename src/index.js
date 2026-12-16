@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import dns from "node:dns";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,19 +8,8 @@ import express from "express";
 import { Bot, InlineKeyboard, webhookCallback } from "grammy";
 import { parse as parseToml } from "smol-toml";
 import { initDb, pool } from "./db.js";
-import dns from "node:dns";
-import { Agent } from "undici";
 
 dns.setDefaultResultOrder("ipv4first");
-
-const telegramDispatcher = new Agent({
-  keepAliveTimeout: 1000,
-  keepAliveMaxTimeout: 2000,
-  connect: {
-    timeout: 10000,
-  },
-});
-
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GAMES_DIR = path.resolve(__dirname, "../games");
@@ -36,12 +26,11 @@ const {
   PORT = 3000,
 } = process.env;
 
-const CLEAN_PUBLIC_URL = PUBLIC_URL.replace(/\/+$/, "").trim();
-
 if (!BOT_TOKEN || !BOT_USERNAME || !ADMIN_PASSWORD_HASH) {
   throw new Error("BOT_TOKEN, BOT_USERNAME, and ADMIN_PASSWORD_HASH must be set in .env");
 }
 
+const CLEAN_PUBLIC_URL = PUBLIC_URL.replace(/\/+$/, "").trim();
 const CLEAN_BOT_USERNAME = BOT_USERNAME.replace(/^@+/, "").trim();
 const CLEAN_SHORT_NAME = MINI_APP_SHORT_NAME.replace(/^\/+|\/+$/g, "").trim();
 const TELEGRAM_API_BASE = TELEGRAM_PROXY_URL.replace(/\/+$/, "");
@@ -52,26 +41,19 @@ const ALLOWED_ADMINS = new Set(
     .filter((id) => Number.isInteger(id) && id > 0)
 );
 
-const WEBHOOK_PATH = "/api/telegram-webhook";
-const WEBHOOK_SECRET = crypto
-  .createHash("sha256")
-  .update(`webhook:${BOT_TOKEN}`)
-  .digest("hex")
-  .slice(0, 32);
-
-if (CLEAN_PUBLIC_URL) {
-  app.post(
-    WEBHOOK_PATH,
-    webhookCallback(bot, "express", { secretToken: WEBHOOK_SECRET })
-  );
-}
-
-
 const bot = new Bot(BOT_TOKEN, {
   client: {
     apiRoot: TELEGRAM_API_BASE,
     timeoutSeconds: 20,
-    fetch: (url, init) => fetch(url, { ...init, dispatcher: telegramDispatcher }),
+    fetch: (url, init = {}) => {
+      const headers = new Headers(init.headers || {});
+      headers.set("Connection", "close");
+      return fetch(url, {
+        ...init,
+        headers,
+        signal: init.signal || AbortSignal.timeout(15000),
+      });
+    },
   },
 });
 
@@ -91,7 +73,8 @@ bot.api.config.use(async (prev, method, payload, signal) => {
         msg.includes("fetch failed") ||
         msg.includes("ECONNRESET") ||
         msg.includes("ETIMEDOUT") ||
-        msg.includes("UND_ERR");
+        msg.includes("UND_ERR") ||
+        msg.includes("TimeoutError");
       if (!isTransient || attempt === 3) throw err;
       await new Promise((r) => setTimeout(r, attempt * 800));
     }
@@ -117,6 +100,20 @@ app.use("/play", express.static(GAMES_DIR));
 app.get(["/webxdc.js", "/play/:slug/webxdc.js"], (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, "telegram-webxdc-shim.js"));
 });
+
+const WEBHOOK_PATH = "/api/telegram-webhook";
+const WEBHOOK_SECRET = crypto
+  .createHash("sha256")
+  .update(`webhook:${BOT_TOKEN}`)
+  .digest("hex")
+  .slice(0, 32);
+
+if (CLEAN_PUBLIC_URL) {
+  app.post(
+    WEBHOOK_PATH,
+    webhookCallback(bot, "express", { secretToken: WEBHOOK_SECRET })
+  );
+}
 
 function getSlugFromRequest(req) {
   const playMatch = req.path.match(/^\/play\/([a-z0-9-]+)\//);
@@ -241,6 +238,39 @@ function buildPlayKeyboard(sessionKey) {
   return new InlineKeyboard().url("🕹 Play Game", directLink);
 }
 
+const pendingCardUpdates = new Map();
+
+function scheduleCardRefresh(chatId, messageId, title, sessionKey, delayMs = 1500) {
+  if (!messageId) return;
+  if (pendingCardUpdates.has(sessionKey)) {
+    clearTimeout(pendingCardUpdates.get(sessionKey));
+  }
+
+  const timer = setTimeout(async () => {
+    pendingCardUpdates.delete(sessionKey);
+    try {
+      const updatedText = await renderCardText(title, sessionKey);
+      await bot.api.editMessageText(chatId, Number(messageId), updatedText, {
+        parse_mode: "HTML",
+        reply_markup: buildPlayKeyboard(sessionKey),
+      });
+    } catch (err) {
+      const desc = String(err?.description || err?.message || err);
+      if (desc.includes("message is not modified")) return;
+
+      const retryMatch = desc.match(/retry after (\d+)/i);
+      if (retryMatch) {
+        const waitMs = (Number(retryMatch[1]) + 1) * 1000;
+        scheduleCardRefresh(chatId, messageId, title, sessionKey, waitMs);
+      } else {
+        console.error(`Failed to edit leaderboard card (${sessionKey}):`, desc);
+      }
+    }
+  }, delayMs);
+
+  pendingCardUpdates.set(sessionKey, timer);
+}
+
 const PB_MODES = {
   off: {
     label: "Off (No personal best announcements)",
@@ -355,7 +385,6 @@ async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt
     });
   } catch (err) {
     const desc = String(err?.description || err?.message || err);
-    // If the replied-to message was deleted/unreplyable, resend without reply_parameters
     if (replyToMessageId && desc.toLowerCase().includes("message to be replied not found")) {
       return sendAnnouncementWithRetry(chatId, text, null, attempt);
     }
@@ -406,7 +435,6 @@ bot.on("message:document", async (ctx) => {
     const slug = `${slugify(title)}-${crypto.randomBytes(3).toString("hex")}`;
     const targetDir = path.join(GAMES_DIR, slug);
 
-    // Prevent Zip-Slip path traversal before extracting
     for (const entry of zip.getEntries()) {
       const resolvedPath = path.resolve(targetDir, entry.entryName);
       if (
@@ -489,7 +517,7 @@ bot.on("message:document", async (ctx) => {
   }
 });
 
-// /leaderboard command for the current group
+// /leaderboard command for all games in the current group
 bot.command("leaderboard", async (ctx) => {
   const { rows } = await pool.query(
     `SELECT s.session_key, g.title
@@ -512,7 +540,6 @@ bot.command("leaderboard", async (ctx) => {
       reply_markup: buildPlayKeyboard(session_key),
     });
 
-    // Small pause between cards to avoid Telegram group message rate limits
     if (i < rows.length - 1) {
       await new Promise((resolve) => setTimeout(resolve, 350));
     }
@@ -714,7 +741,7 @@ function verifyAdminPassword(plainPassword) {
 }
 
 function createAdminToken() {
-  const exp = Date.now() + 12 * 60 * 60 * 1000; // 12 hours
+  const exp = Date.now() + 12 * 60 * 60 * 1000;
   const sig = crypto
     .createHmac("sha256", BOT_TOKEN)
     .update(`admin:${exp}`)
@@ -798,72 +825,6 @@ app.delete("/api/admin/games/:slug", requireAdminAuth, async (req, res) => {
   res.json({ ok: true, deleted: slug });
 });
 
-async function start() {
-  await initDb();
-  console.log(
-    `Bot: @${CLEAN_BOT_USERNAME} | App: ${CLEAN_SHORT_NAME || "(main)"} | Admins: ${ALLOWED_ADMINS.size}`
-  );
-  app.listen(PORT, () => {
-    console.log(`webxdc bridge listening on port ${PORT}`);
-  });
-
-  if (CLEAN_PUBLIC_URL) {
-    const webhookUrl = `${CLEAN_PUBLIC_URL}${WEBHOOK_PATH}`;
-    await bot.api.setWebhook(webhookUrl, {
-      secret_token: WEBHOOK_SECRET,
-      drop_pending_updates: true,
-    });
-    console.log(`Webhook active: ${webhookUrl}`);
-  } else {
-    await bot.api.deleteWebhook({ drop_pending_updates: true }).catch(() => {});
-    bot.start();
-    console.log("Polling mode active (PUBLIC_URL not set)");
-  }
-}
-
-
-start();
-
-const pendingCardUpdates = new Map();
-
-function scheduleCardRefresh(chatId, messageId, title, sessionKey, delayMs = 1500) {
-  if (!messageId) return;
-  if (pendingCardUpdates.has(sessionKey)) {
-    clearTimeout(pendingCardUpdates.get(sessionKey));
-  }
-
-  const timer = setTimeout(async () => {
-    pendingCardUpdates.delete(sessionKey);
-    try {
-      const updatedText = await renderCardText(title, sessionKey);
-      await bot.api.editMessageText(chatId, Number(messageId), updatedText, {
-        parse_mode: "HTML",
-        reply_markup: buildPlayKeyboard(sessionKey),
-      });
-    } catch (err) {
-      const desc = String(err?.description || err?.message || err);
-      if (desc.includes("message is not modified")) return;
-
-      const retryMatch = desc.match(/retry after (\d+)/i);
-      if (retryMatch) {
-        const waitMs = (Number(retryMatch[1]) + 1) * 1000;
-        scheduleCardRefresh(chatId, messageId, title, sessionKey, waitMs);
-      } else {
-        console.error(`Failed to edit leaderboard card (${sessionKey}):`, desc);
-      }
-    }
-  }, delayMs);
-
-  pendingCardUpdates.set(sessionKey, timer);
-}
-
-app.post(
-  "/api/telegram-webhook",
-  webhookCallback(bot, "express", { secretToken: WEBHOOK_SECRET })
-);
-
-
-// List all recorded scores across sessions (for anti-cheat moderation)
 app.get("/api/admin/scores", requireAdminAuth, async (_req, res) => {
   const { rows } = await pool.query(`
     SELECT
@@ -884,7 +845,6 @@ app.get("/api/admin/scores", requireAdminAuth, async (_req, res) => {
   res.json(rows);
 });
 
-// Delete a cheated score record and refresh the Telegram leaderboard card
 app.delete("/api/admin/scores/:sessionKey/:userId", requireAdminAuth, async (req, res) => {
   const sessionKey = String(req.params.sessionKey || "");
   const userId = String(req.params.userId || "");
@@ -914,7 +874,6 @@ app.delete("/api/admin/scores/:sessionKey/:userId", requireAdminAuth, async (req
     return res.status(404).json({ error: "Score record not found" });
   }
 
-  // Also remove that user's updates in this session so the in-game scoreboard stays clean
   await pool.query(
     `DELETE FROM updates WHERE session_key = $1 AND sender_id = $2`,
     [sessionKey, userId]
@@ -951,43 +910,6 @@ app.delete("/api/admin/scores/:sessionKey/:userId", requireAdminAuth, async (req
   });
 });
 
-// List known group chats from sessions
-app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
-  const { rows } = await pool.query(`
-    SELECT
-      s.chat_id::text AS chat_id,
-      COUNT(DISTINCT s.session_key)::int AS session_count,
-      MAX(s.created_at) AS last_active
-    FROM sessions s
-    GROUP BY s.chat_id
-    ORDER BY last_active DESC
-  `);
-  res.json(rows);
-});
-
-// Send a message through the bot to a group chat
-app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
-  const chatId = String(req.body?.chatId || "").trim();
-  const text = String(req.body?.text || "").trim();
-
-  if (!/^-?\d+$/.test(chatId)) {
-    return res.status(400).json({ error: "Valid numeric chatId is required" });
-  }
-  if (!text) {
-    return res.status(400).json({ error: "Message text cannot be empty" });
-  }
-
-  try {
-    const sent = await bot.api.sendMessage(chatId, text, {
-      parse_mode: "HTML",
-    });
-    res.json({ ok: true, messageId: sent.message_id });
-  } catch (err) {
-    const desc = String(err?.description || err?.message || err);
-    res.status(502).json({ error: `Telegram API error: ${desc}` });
-  }
-});
-
 app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
   const { rows } = await pool.query(`
     SELECT
@@ -1012,3 +934,50 @@ app.post("/api/admin/chats/:chatId/pbmode", requireAdminAuth, async (req, res) =
   await setChatPbMode(chatId, mode);
   res.json({ ok: true, chatId, mode });
 });
+
+app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
+  const chatId = String(req.body?.chatId || "").trim();
+  const text = String(req.body?.text || "").trim();
+
+  if (!/^-?\d+$/.test(chatId)) {
+    return res.status(400).json({ error: "Valid numeric chatId is required" });
+  }
+  if (!text) {
+    return res.status(400).json({ error: "Message text cannot be empty" });
+  }
+
+  try {
+    const sent = await bot.api.sendMessage(chatId, text, {
+      parse_mode: "HTML",
+    });
+    res.json({ ok: true, messageId: sent.message_id });
+  } catch (err) {
+    const desc = String(err?.description || err?.message || err);
+    res.status(502).json({ error: `Telegram API error: ${desc}` });
+  }
+});
+
+async function start() {
+  await initDb();
+  console.log(
+    `Bot: @${CLEAN_BOT_USERNAME} | App: ${CLEAN_SHORT_NAME || "(main)"} | Admins: ${ALLOWED_ADMINS.size}`
+  );
+  app.listen(PORT, () => {
+    console.log(`webxdc bridge listening on port ${PORT}`);
+  });
+
+  if (CLEAN_PUBLIC_URL) {
+    const webhookUrl = `${CLEAN_PUBLIC_URL}${WEBHOOK_PATH}`;
+    await bot.api.setWebhook(webhookUrl, {
+      secret_token: WEBHOOK_SECRET,
+      drop_pending_updates: true,
+    });
+    console.log(`Webhook active: ${webhookUrl}`);
+  } else {
+    await bot.api.deleteWebhook({ drop_pending_updates: true }).catch(() => {});
+    bot.start();
+    console.log("Polling mode active (PUBLIC_URL not set)");
+  }
+}
+
+start();
