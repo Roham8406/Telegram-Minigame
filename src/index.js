@@ -340,12 +340,20 @@ bot.on("message:document", async (ctx) => {
 
   try {
     console.log("[xdc] calling ctx.getFile()...");
-    const file = await ctx.getFile();
+    const file = await Promise.race([
+      ctx.getFile(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("getFile timed out after 15s")), 15000)
+      ),
+    ]);
     console.log("[xdc] getFile succeeded, file_path:", file.file_path);
 
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
     console.log("[xdc] fetching file from:", `${TELEGRAM_API_BASE}/file/bot<REDACTED>/${file.file_path}`);
-    const response = await fetch(fileUrl);
+    const response = await fetch(fileUrl, {
+      headers: { Connection: "close" },
+      signal: AbortSignal.timeout(20000),
+    });
     console.log("[xdc] fetch response status:", response.status, response.statusText);
     if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
 
