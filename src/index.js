@@ -39,7 +39,13 @@ const ALLOWED_ADMINS = new Set(
 const bot = new Bot(BOT_TOKEN, {
   client: {
     apiRoot: TELEGRAM_API_BASE,
+    timeoutSeconds: 25,
   },
+});
+
+bot.catch((err) => {
+  const detail = err.error?.description || err.error?.message || err.message || err;
+  console.error(`grammY error on update ${err.ctx?.update?.update_id}:`, detail);
 });
 
 const app = express();
@@ -256,24 +262,26 @@ bot.command("pbmode", async (ctx) => {
 bot.callbackQuery(/^pbmode:([a-z_]+)$/, async (ctx) => {
   const mode = ctx.match[1];
   if (!PB_MODES[mode]) {
-    return ctx.answerCallbackQuery({ text: "Invalid option.", show_alert: true });
+    return ctx.answerCallbackQuery({ text: "Invalid option.", show_alert: true }).catch(() => {});
   }
   if (!(await canConfigureGroup(ctx))) {
     return ctx.answerCallbackQuery({
       text: "Only the group owner or admins can change this setting.",
       show_alert: true,
-    });
+    }).catch(() => {});
   }
 
   await setChatPbMode(ctx.chat.id, mode);
-  await ctx.answerCallbackQuery({ text: `Set to: ${PB_MODES[mode].short}` });
-  await ctx.editMessageText(
-    `⚙️ <b>Personal Best Announcement Mode</b>\nCurrent: <b>${PB_MODES[mode].label}</b>\n\nChoose when 🔥 Personal Best messages should be sent in this group:`,
-    {
-      parse_mode: "HTML",
-      reply_markup: buildPbModeKeyboard(mode),
-    }
-  ).catch(() => {});
+  await ctx.answerCallbackQuery({ text: `Set to: ${PB_MODES[mode].short}` }).catch(() => {});
+  await ctx
+    .editMessageText(
+      `⚙️ <b>Personal Best Announcement Mode</b>\nCurrent: <b>${PB_MODES[mode].label}</b>\n\nChoose when 🔥 Personal Best messages should be sent in this group:`,
+      {
+        parse_mode: "HTML",
+        reply_markup: buildPbModeKeyboard(mode),
+      }
+    )
+    .catch(() => {});
 });
 
 async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt = 1) {
