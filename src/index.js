@@ -1,15 +1,12 @@
 import crypto from "node:crypto";
-import dns from "node:dns";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import AdmZip from "adm-zip";
 import express from "express";
-import { Bot, InlineKeyboard, webhookCallback } from "grammy";
+import { Bot, InlineKeyboard } from "grammy";
 import { parse as parseToml } from "smol-toml";
 import { initDb, pool } from "./db.js";
-
-dns.setDefaultResultOrder("ipv4first");
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GAMES_DIR = path.resolve(__dirname, "../games");
@@ -20,7 +17,6 @@ const {
   BOT_USERNAME,
   MINI_APP_SHORT_NAME = "play",
   TELEGRAM_PROXY_URL = "https://api.telegram.org",
-  PUBLIC_URL = "",
   ADMIN_IDS = "",
   ADMIN_PASSWORD_HASH,
   PORT = 3000,
@@ -30,7 +26,6 @@ if (!BOT_TOKEN || !BOT_USERNAME || !ADMIN_PASSWORD_HASH) {
   throw new Error("BOT_TOKEN, BOT_USERNAME, and ADMIN_PASSWORD_HASH must be set in .env");
 }
 
-const CLEAN_PUBLIC_URL = PUBLIC_URL.replace(/\/+$/, "").trim();
 const CLEAN_BOT_USERNAME = BOT_USERNAME.replace(/^@+/, "").trim();
 const CLEAN_SHORT_NAME = MINI_APP_SHORT_NAME.replace(/^\/+|\/+$/g, "").trim();
 const TELEGRAM_API_BASE = TELEGRAM_PROXY_URL.replace(/\/+$/, "");
@@ -44,76 +39,10 @@ const ALLOWED_ADMINS = new Set(
 const bot = new Bot(BOT_TOKEN, {
   client: {
     apiRoot: TELEGRAM_API_BASE,
-    timeoutSeconds: 30,
-    fetch: (url, init = {}) => {
-      const headers = new Headers(init.headers || {});
-      headers.set("Connection", "close");
-      return fetch(url, {
-        ...init,
-        headers,
-        signal: init.signal || AbortSignal.timeout(30000),
-      });
-    },
   },
 });
 
-bot.api.config.use(async (prev, method, payload, signal) => {
-  if (method === "getUpdates") {
-    return prev(method, payload, signal);
-  }
-  let lastErr;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      return await prev(method, payload, signal);
-    } catch (err) {
-      lastErr = err;
-      const msg = String(err?.message || err);
-      const isTransient =
-        msg.includes("Network request") ||
-        msg.includes("fetch failed") ||
-        msg.includes("ECONNRESET") ||
-        msg.includes("ETIMEDOUT") ||
-        msg.includes("UND_ERR") ||
-        msg.includes("TimeoutError");
-      if (!isTransient || attempt === 3) throw err;
-      await new Promise((r) => setTimeout(r, attempt * 800));
-    }
-  }
-  throw lastErr;
-});
-
-bot.catch((err) => {
-  const inner = err.error || err;
-  const cause = inner?.cause || inner?.error?.cause || "";
-  console.error(
-    `grammY error on update ${err.ctx?.update?.update_id}:`,
-    inner?.description || inner?.message || inner,
-    cause ? `| cause: ${cause.code || ""} ${cause.address || ""}:${cause.port || ""} ${cause.message || cause}` : ""
-  );
-});
-
 const app = express();
-
-const WEBHOOK_PATH = "/api/telegram-webhook";
-const WEBHOOK_SECRET = crypto
-  .createHash("sha256")
-  .update(`webhook:${BOT_TOKEN}`)
-  .digest("hex")
-  .slice(0, 32);
-
-if (CLEAN_PUBLIC_URL) {
-  app.post(
-    WEBHOOK_PATH,
-    express.json({ limit: "2mb" }),
-    (req, res, next) => {
-      if (!req.body || typeof req.body !== "object" || typeof req.body.update_id !== "number") {
-        return res.status(200).json({ ok: true });
-      }
-      next();
-    },
-    webhookCallback(bot, "express", "return", 30000, WEBHOOK_SECRET)
-  );
-}
 
 app.use(express.json({ limit: "2mb" }));
 app.use(express.static(PUBLIC_DIR));
@@ -245,39 +174,6 @@ function buildPlayKeyboard(sessionKey) {
   return new InlineKeyboard().url("🕹 Play Game", directLink);
 }
 
-const pendingCardUpdates = new Map();
-
-function scheduleCardRefresh(chatId, messageId, title, sessionKey, delayMs = 1500) {
-  if (!messageId) return;
-  if (pendingCardUpdates.has(sessionKey)) {
-    clearTimeout(pendingCardUpdates.get(sessionKey));
-  }
-
-  const timer = setTimeout(async () => {
-    pendingCardUpdates.delete(sessionKey);
-    try {
-      const updatedText = await renderCardText(title, sessionKey);
-      await bot.api.editMessageText(chatId, Number(messageId), updatedText, {
-        parse_mode: "HTML",
-        reply_markup: buildPlayKeyboard(sessionKey),
-      });
-    } catch (err) {
-      const desc = String(err?.description || err?.message || err);
-      if (desc.includes("message is not modified")) return;
-
-      const retryMatch = desc.match(/retry after (\d+)/i);
-      if (retryMatch) {
-        const waitMs = (Number(retryMatch[1]) + 1) * 1000;
-        scheduleCardRefresh(chatId, messageId, title, sessionKey, waitMs);
-      } else {
-        console.error(`Failed to edit leaderboard card (${sessionKey}):`, desc);
-      }
-    }
-  }, delayMs);
-
-  pendingCardUpdates.set(sessionKey, timer);
-}
-
 const PB_MODES = {
   off: {
     label: "Off (No personal best announcements)",
@@ -360,26 +256,24 @@ bot.command("pbmode", async (ctx) => {
 bot.callbackQuery(/^pbmode:([a-z_]+)$/, async (ctx) => {
   const mode = ctx.match[1];
   if (!PB_MODES[mode]) {
-    return ctx.answerCallbackQuery({ text: "Invalid option.", show_alert: true }).catch(() => {});
+    return ctx.answerCallbackQuery({ text: "Invalid option.", show_alert: true });
   }
   if (!(await canConfigureGroup(ctx))) {
     return ctx.answerCallbackQuery({
       text: "Only the group owner or admins can change this setting.",
       show_alert: true,
-    }).catch(() => {});
+    });
   }
 
   await setChatPbMode(ctx.chat.id, mode);
-  await ctx.answerCallbackQuery({ text: `Set to: ${PB_MODES[mode].short}` }).catch(() => {});
-  await ctx
-    .editMessageText(
-      `⚙️ <b>Personal Best Announcement Mode</b>\nCurrent: <b>${PB_MODES[mode].label}</b>\n\nChoose when 🔥 Personal Best messages should be sent in this group:`,
-      {
-        parse_mode: "HTML",
-        reply_markup: buildPbModeKeyboard(mode),
-      }
-    )
-    .catch(() => {});
+  await ctx.answerCallbackQuery({ text: `Set to: ${PB_MODES[mode].short}` });
+  await ctx.editMessageText(
+    `⚙️ <b>Personal Best Announcement Mode</b>\nCurrent: <b>${PB_MODES[mode].label}</b>\n\nChoose when 🔥 Personal Best messages should be sent in this group:`,
+    {
+      parse_mode: "HTML",
+      reply_markup: buildPbModeKeyboard(mode),
+    }
+  ).catch(() => {});
 });
 
 async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt = 1) {
@@ -392,6 +286,7 @@ async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt
     });
   } catch (err) {
     const desc = String(err?.description || err?.message || err);
+    // If the replied-to message was deleted/unreplyable, resend without reply_parameters
     if (replyToMessageId && desc.toLowerCase().includes("message to be replied not found")) {
       return sendAnnouncementWithRetry(chatId, text, null, attempt);
     }
@@ -408,36 +303,6 @@ async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt
 }
 
 // 1. Handle .xdc document uploads (restricted to ALLOWED_ADMINS)
-async function fetchWithRetry(url, attempts = 3, timeoutMs = 30000) {
-  let lastErr;
-  for (let i = 1; i <= attempts; i++) {
-    try {
-      const res = await fetch(url, {
-        headers: { Connection: "close" },
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res;
-    } catch (err) {
-      lastErr = err;
-      if (i === attempts) break;
-      await new Promise((r) => setTimeout(r, i * 1000));
-    }
-  }
-  throw lastErr;
-}
-
-async function readArrayBufferWithTimeout(response, timeoutMs = 30000) {
-  const timer = setTimeout(() => {
-    response.body?.cancel?.().catch(() => {});
-  }, timeoutMs);
-  try {
-    return await response.arrayBuffer();
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
   if (!doc.file_name || !doc.file_name.toLowerCase().endsWith(".xdc")) return;
@@ -450,18 +315,12 @@ bot.on("message:document", async (ctx) => {
   const statusMsg = await ctx.reply("⏳ Unpacking Delta Chat game (.xdc)...");
 
   try {
-    console.log(`[xdc] start ${doc.file_name} (${doc.file_size || "?"} bytes) in chat ${ctx.chat.id}`);
     const file = await ctx.getFile();
-    console.log(`[xdc] got file_path: ${file.file_path}`);
-
     const fileUrl = `${TELEGRAM_API_BASE}/file/bot${BOT_TOKEN}/${file.file_path}`;
-    const response = await fetchWithRetry(fileUrl, 3, 30000);
-    console.log(`[xdc] response headers ok, reading body...`);
+    const response = await fetch(fileUrl);
+    if (!response.ok) throw new Error("Failed to download .xdc from Telegram");
 
-    const arrayBuf = await readArrayBufferWithTimeout(response, 30000);
-    const buffer = Buffer.from(arrayBuf);
-    console.log(`[xdc] buffered ${buffer.length} bytes, unzipping...`);
-
+    const buffer = Buffer.from(await response.arrayBuffer());
     const zip = new AdmZip(buffer);
 
     let title = doc.file_name.replace(/\.xdc$/i, "");
@@ -478,6 +337,7 @@ bot.on("message:document", async (ctx) => {
     const slug = `${slugify(title)}-${crypto.randomBytes(3).toString("hex")}`;
     const targetDir = path.join(GAMES_DIR, slug);
 
+    // Prevent Zip-Slip path traversal before extracting
     for (const entry of zip.getEntries()) {
       const resolvedPath = path.resolve(targetDir, entry.entryName);
       if (
@@ -490,7 +350,6 @@ bot.on("message:document", async (ctx) => {
 
     fs.mkdirSync(targetDir, { recursive: true });
     zip.extractAllTo(targetDir, true);
-    console.log(`[xdc] extracted to ${slug}, writing index.html...`);
 
     const indexPath = path.join(targetDir, "index.html");
     if (!fs.existsSync(indexPath)) {
@@ -500,17 +359,9 @@ bot.on("message:document", async (ctx) => {
     let html = fs.readFileSync(indexPath, "utf8");
 
     html = html.replace(/\s+crossorigin(?:=["'][^"']*["'])?/gi, "");
-    html = html.replace(
-      /<script\b[^>]*\bsrc=["'](?:\.\/|\/)?webxdc\.js["'][^>]*>\s*<\/script>/gi,
-      ""
-    );
-
-    const hasRootRelative = /(?:href|src|data-src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/i.test(html);
+    const hasRootRelative = /(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/i.test(html);
     if (hasRootRelative) {
-      html = html.replace(
-        /(href|src|data-src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/gi,
-        '$1="'
-      );
+      html = html.replace(/(href|src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/gi, '$1="');
     }
 
     const baseTag = hasRootRelative ? `<base href="/play/${slug}/">` : "";
@@ -544,7 +395,6 @@ bot.on("message:document", async (ctx) => {
       [sessionKey, chatId, slug]
     );
 
-    console.log(`[xdc] extracted ${slug}, updating card...`);
     const cardText = await renderCardText(title, sessionKey);
     const sentCard = await ctx.api.editMessageText(
       chatId,
@@ -570,15 +420,14 @@ bot.on("message:document", async (ctx) => {
   }
 });
 
-// /leaderboard command for all games in the current group
+// /leaderboard command for the current group
 bot.command("leaderboard", async (ctx) => {
   const { rows } = await pool.query(
     `SELECT s.session_key, g.title
      FROM sessions s
      JOIN games g ON g.slug = s.game_slug
      WHERE s.chat_id = $1
-     ORDER BY s.created_at DESC
-     LIMIT 1`,
+     ORDER BY s.created_at ASC`,
     [ctx.chat.id]
   );
 
@@ -586,11 +435,19 @@ bot.command("leaderboard", async (ctx) => {
     return ctx.reply("No games have been uploaded to this group yet.");
   }
 
-  const text = await renderCardText(rows[0].title, rows[0].session_key);
-  await ctx.reply(text, {
-    parse_mode: "HTML",
-    reply_markup: buildPlayKeyboard(rows[0].session_key),
-  });
+  for (let i = 0; i < rows.length; i++) {
+    const { session_key, title } = rows[i];
+    const text = await renderCardText(title, session_key);
+    await ctx.reply(text, {
+      parse_mode: "HTML",
+      reply_markup: buildPlayKeyboard(session_key),
+    });
+
+    // Small pause between cards to avoid Telegram group message rate limits
+    if (i < rows.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  }
 });
 
 // 2. Mini App Entrypoint
@@ -788,7 +645,7 @@ function verifyAdminPassword(plainPassword) {
 }
 
 function createAdminToken() {
-  const exp = Date.now() + 12 * 60 * 60 * 1000;
+  const exp = Date.now() + 12 * 60 * 60 * 1000; // 12 hours
   const sig = crypto
     .createHmac("sha256", BOT_TOKEN)
     .update(`admin:${exp}`)
@@ -872,6 +729,51 @@ app.delete("/api/admin/games/:slug", requireAdminAuth, async (req, res) => {
   res.json({ ok: true, deleted: slug });
 });
 
+async function start() {
+  await initDb();
+  console.log(`Bot: @${CLEAN_BOT_USERNAME} | App: ${CLEAN_SHORT_NAME || "(main)"} | Admins: ${ALLOWED_ADMINS.size}`);
+  app.listen(PORT, () => {
+    console.log(`webxdc bridge listening on port ${PORT}`);
+  });
+  bot.start();
+}
+
+start();
+
+const pendingCardUpdates = new Map();
+
+function scheduleCardRefresh(chatId, messageId, title, sessionKey, delayMs = 1500) {
+  if (!messageId) return;
+  if (pendingCardUpdates.has(sessionKey)) {
+    clearTimeout(pendingCardUpdates.get(sessionKey));
+  }
+
+  const timer = setTimeout(async () => {
+    pendingCardUpdates.delete(sessionKey);
+    try {
+      const updatedText = await renderCardText(title, sessionKey);
+      await bot.api.editMessageText(chatId, Number(messageId), updatedText, {
+        parse_mode: "HTML",
+        reply_markup: buildPlayKeyboard(sessionKey),
+      });
+    } catch (err) {
+      const desc = String(err?.description || err?.message || err);
+      if (desc.includes("message is not modified")) return;
+
+      const retryMatch = desc.match(/retry after (\d+)/i);
+      if (retryMatch) {
+        const waitMs = (Number(retryMatch[1]) + 1) * 1000;
+        scheduleCardRefresh(chatId, messageId, title, sessionKey, waitMs);
+      } else {
+        console.error(`Failed to edit leaderboard card (${sessionKey}):`, desc);
+      }
+    }
+  }, delayMs);
+
+  pendingCardUpdates.set(sessionKey, timer);
+}
+
+// List all recorded scores across sessions (for anti-cheat moderation)
 app.get("/api/admin/scores", requireAdminAuth, async (_req, res) => {
   const { rows } = await pool.query(`
     SELECT
@@ -892,6 +794,7 @@ app.get("/api/admin/scores", requireAdminAuth, async (_req, res) => {
   res.json(rows);
 });
 
+// Delete a cheated score record and refresh the Telegram leaderboard card
 app.delete("/api/admin/scores/:sessionKey/:userId", requireAdminAuth, async (req, res) => {
   const sessionKey = String(req.params.sessionKey || "");
   const userId = String(req.params.userId || "");
@@ -921,6 +824,7 @@ app.delete("/api/admin/scores/:sessionKey/:userId", requireAdminAuth, async (req
     return res.status(404).json({ error: "Score record not found" });
   }
 
+  // Also remove that user's updates in this session so the in-game scoreboard stays clean
   await pool.query(
     `DELETE FROM updates WHERE session_key = $1 AND sender_id = $2`,
     [sessionKey, userId]
@@ -957,6 +861,43 @@ app.delete("/api/admin/scores/:sessionKey/:userId", requireAdminAuth, async (req
   });
 });
 
+// List known group chats from sessions
+app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
+  const { rows } = await pool.query(`
+    SELECT
+      s.chat_id::text AS chat_id,
+      COUNT(DISTINCT s.session_key)::int AS session_count,
+      MAX(s.created_at) AS last_active
+    FROM sessions s
+    GROUP BY s.chat_id
+    ORDER BY last_active DESC
+  `);
+  res.json(rows);
+});
+
+// Send a message through the bot to a group chat
+app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
+  const chatId = String(req.body?.chatId || "").trim();
+  const text = String(req.body?.text || "").trim();
+
+  if (!/^-?\d+$/.test(chatId)) {
+    return res.status(400).json({ error: "Valid numeric chatId is required" });
+  }
+  if (!text) {
+    return res.status(400).json({ error: "Message text cannot be empty" });
+  }
+
+  try {
+    const sent = await bot.api.sendMessage(chatId, text, {
+      parse_mode: "HTML",
+    });
+    res.json({ ok: true, messageId: sent.message_id });
+  } catch (err) {
+    const desc = String(err?.description || err?.message || err);
+    res.status(502).json({ error: `Telegram API error: ${desc}` });
+  }
+});
+
 app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
   const { rows } = await pool.query(`
     SELECT
@@ -981,50 +922,3 @@ app.post("/api/admin/chats/:chatId/pbmode", requireAdminAuth, async (req, res) =
   await setChatPbMode(chatId, mode);
   res.json({ ok: true, chatId, mode });
 });
-
-app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
-  const chatId = String(req.body?.chatId || "").trim();
-  const text = String(req.body?.text || "").trim();
-
-  if (!/^-?\d+$/.test(chatId)) {
-    return res.status(400).json({ error: "Valid numeric chatId is required" });
-  }
-  if (!text) {
-    return res.status(400).json({ error: "Message text cannot be empty" });
-  }
-
-  try {
-    const sent = await bot.api.sendMessage(chatId, text, {
-      parse_mode: "HTML",
-    });
-    res.json({ ok: true, messageId: sent.message_id });
-  } catch (err) {
-    const desc = String(err?.description || err?.message || err);
-    res.status(502).json({ error: `Telegram API error: ${desc}` });
-  }
-});
-
-async function start() {
-  await initDb();
-  console.log(
-    `Bot: @${CLEAN_BOT_USERNAME} | App: ${CLEAN_SHORT_NAME || "(main)"} | Admins: ${ALLOWED_ADMINS.size}`
-  );
-  app.listen(PORT, () => {
-    console.log(`webxdc bridge listening on port ${PORT}`);
-  });
-
-  if (CLEAN_PUBLIC_URL) {
-    const webhookUrl = `${CLEAN_PUBLIC_URL}${WEBHOOK_PATH}`;
-    await bot.api.setWebhook(webhookUrl, {
-      secret_token: WEBHOOK_SECRET,
-      drop_pending_updates: true,
-    });
-    console.log(`Webhook active: ${webhookUrl}`);
-  } else {
-    await bot.api.deleteWebhook({ drop_pending_updates: true }).catch(() => {});
-    bot.start();
-    console.log("Polling mode active (PUBLIC_URL not set)");
-  }
-}
-
-start();
