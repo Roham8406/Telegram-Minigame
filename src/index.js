@@ -7,6 +7,9 @@ import express from "express";
 import { Bot, InlineKeyboard } from "grammy";
 import { parse as parseToml } from "smol-toml";
 import { initDb, pool } from "./db.js";
+import dns from "node:dns";
+dns.setDefaultResultOrder("ipv4first");
+
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GAMES_DIR = path.resolve(__dirname, "../games");
@@ -41,6 +44,15 @@ console.log("[init] TELEGRAM_API_BASE:", TELEGRAM_API_BASE);
 const bot = new Bot(BOT_TOKEN, {
   client: {
     apiRoot: TELEGRAM_API_BASE,
+    fetch: (url, init = {}) => {
+      const headers = new Headers(init.headers || {});
+      headers.set("Connection", "close");
+      return fetch(url, {
+        ...init,
+        headers,
+        signal: init.signal || AbortSignal.timeout(15000),
+      });
+    },
   },
 });
 
