@@ -155,9 +155,15 @@
         </div>
       </div>
 
-      <!-- Panel 3: Uploaded Games -->
+            <!-- Panel 3: Game Templates (Add / Edit / Replace .xdc) -->
       <div class="card">
-        <h2>Uploaded .xdc Games</h2>
+        <h2>Game Templates (.xdc)</h2>
+        <div class="row" style="margin-bottom: 12px;">
+          <input type="text" id="newGameTitle" placeholder="Optional custom title..." style="min-width: 220px;" />
+          <input type="file" id="newGameFile" accept=".xdc" style="flex: 1; padding: 7px;" />
+          <button id="uploadGameBtn" onclick="uploadGameTemplate()">Upload Template</button>
+        </div>
+        <div id="gameStatus" class="status"></div>
         <div style="overflow-x: auto;">
           <table>
             <thead>
@@ -166,7 +172,7 @@
                 <th>Slug</th>
                 <th>Sessions</th>
                 <th>Players</th>
-                <th>Action</th>
+                <th>Actions</th>
               </tr>
             </thead>
             <tbody id="gamesBody"></tbody>
@@ -357,11 +363,106 @@
       }
     }
 
+        async function uploadGameTemplate() {
+      const fileInput = document.getElementById("newGameFile");
+      const titleInput = document.getElementById("newGameTitle");
+      const statusEl = document.getElementById("gameStatus");
+      const btn = document.getElementById("uploadGameBtn");
+      const file = fileInput.files[0];
+
+      statusEl.className = "status";
+      if (!file) {
+        statusEl.className = "status err";
+        statusEl.textContent = "Please choose a .xdc file first.";
+        return;
+      }
+
+      btn.disabled = true;
+      statusEl.textContent = `Uploading ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)...`;
+      try {
+        const res = await fetch("/api/admin/games", {
+          method: "POST",
+          headers: {
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/octet-stream",
+            "X-File-Name": encodeURIComponent(file.name),
+            "X-Game-Title": encodeURIComponent(titleInput.value.trim()),
+          },
+          body: file,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Upload failed");
+
+        statusEl.className = "status ok";
+        statusEl.textContent = `Added template "${data.title}" (${data.slug}).`;
+        fileInput.value = "";
+        titleInput.value = "";
+        await loadGames();
+      } catch (err) {
+        statusEl.className = "status err";
+        statusEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function renameGame(slug, currentTitle) {
+      const nextTitle = prompt("New game title:", currentTitle);
+      if (!nextTitle || nextTitle.trim() === currentTitle) return;
+      const statusEl = document.getElementById("gameStatus");
+      try {
+        await apiFetch(`/api/admin/games/${encodeURIComponent(slug)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ title: nextTitle.trim() }),
+        });
+        statusEl.className = "status ok";
+        statusEl.textContent = `Renamed to "${nextTitle.trim()}".`;
+        await loadGames();
+      } catch (err) {
+        statusEl.className = "status err";
+        statusEl.textContent = err.message;
+      }
+    }
+
+    function replaceGameFile(slug, title) {
+      const picker = document.createElement("input");
+      picker.type = "file";
+      picker.accept = ".xdc";
+      picker.onchange = async () => {
+        const file = picker.files[0];
+        if (!file) return;
+        const statusEl = document.getElementById("gameStatus");
+        statusEl.className = "status";
+        statusEl.textContent = `Replacing ${title} with ${file.name}...`;
+        try {
+          const res = await fetch(`/api/admin/games/${encodeURIComponent(slug)}/file`, {
+            method: "PUT",
+            headers: {
+              "Authorization": "Bearer " + token,
+              "Content-Type": "application/octet-stream",
+              "X-File-Name": encodeURIComponent(file.name),
+              "X-Game-Title": encodeURIComponent(title),
+            },
+            body: file,
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || "Replace failed");
+          statusEl.className = "status ok";
+          statusEl.textContent = `Updated .xdc archive for "${data.title}".`;
+          await loadGames();
+        } catch (err) {
+          statusEl.className = "status err";
+          statusEl.textContent = err.message;
+        }
+      };
+      picker.click();
+    }
+
     async function loadGames() {
       const games = await apiFetch("/api/admin/games");
       const tbody = document.getElementById("gamesBody");
       if (games.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="color: var(--muted);">No games uploaded.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" style="color: var(--muted);">No game templates uploaded.</td></tr>`;
         return;
       }
       tbody.innerHTML = games
@@ -372,10 +473,10 @@
             <td><span class="badge">${escapeHtml(g.slug)}</span></td>
             <td>${g.session_count}</td>
             <td>${g.player_count}</td>
-            <td>
-              <button class="danger" onclick="deleteGame('${escapeHtml(g.slug)}', '${escapeHtml(g.title)}')">
-                Delete Game
-              </button>
+            <td class="row">
+              <button class="secondary" onclick="renameGame('${escapeHtml(g.slug)}', '${escapeHtml(g.title)}')">Rename</button>
+              <button class="secondary" onclick="replaceGameFile('${escapeHtml(g.slug)}', '${escapeHtml(g.title)}')">Replace .xdc</button>
+              <button class="danger" onclick="deleteGame('${escapeHtml(g.slug)}', '${escapeHtml(g.title)}')">Delete</button>
             </td>
           </tr>`
         )

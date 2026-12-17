@@ -158,6 +158,84 @@ function escapeHtml(str) {
     .replace(/>/g, "&gt;");
 }
 
+function unpackXdcBuffer(buffer, originalFileName, customTitle = "", existingSlug = null) {
+  const zip = new AdmZip(buffer);
+
+  let title = (customTitle || "").trim();
+  if (!title) {
+    title = originalFileName.replace(/\.xdc$/i, "");
+    const manifestEntry = zip.getEntry("manifest.toml");
+    if (manifestEntry) {
+      try {
+        const parsed = parseToml(manifestEntry.getData().toString("utf8"));
+        if (parsed.name) title = String(parsed.name);
+      } catch {
+        // Fallback to filename
+      }
+    }
+  }
+
+  const slug = existingSlug || `${slugify(title)}-${crypto.randomBytes(3).toString("hex")}`;
+  const targetDir = path.join(GAMES_DIR, slug);
+
+  // Prevent Zip-Slip path traversal
+  for (const entry of zip.getEntries()) {
+    const resolvedPath = path.resolve(targetDir, entry.entryName);
+    if (resolvedPath !== targetDir && !resolvedPath.startsWith(targetDir + path.sep)) {
+      throw new Error("Unsafe file path detected inside .xdc archive");
+    }
+  }
+
+  if (existingSlug && targetDir.startsWith(GAMES_DIR + path.sep)) {
+    fs.rmSync(targetDir, { recursive: true, force: true });
+  }
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  zip.extractAllTo(targetDir, true);
+
+  const indexPath = path.join(targetDir, "index.html");
+  if (!fs.existsSync(indexPath)) {
+    throw new Error("Invalid .xdc archive: missing index.html");
+  }
+
+  let html = fs.readFileSync(indexPath, "utf8");
+  html = html.replace(/\s+crossorigin(?:=["'][^"']*["'])?/gi, "");
+  html = html.replace(
+    /<script\b[^>]*\bsrc=["'](?:\.\/|\/)?webxdc\.js["'][^>]*>\s*<\/script>/gi,
+    ""
+  );
+
+  const hasRootRelative = /(?:href|src|data-src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/i.test(html);
+  if (hasRootRelative) {
+    html = html.replace(
+      /(href|src|data-src)=["']\/(?!\/|play\/|telegram-webxdc-shim\.js|webxdc\.js)/gi,
+      '$1="'
+    );
+  }
+
+  const baseTag = hasRootRelative ? `<base href="/play/${slug}/">` : "";
+  const injection = `
+    ${baseTag}
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <script src="/telegram-webxdc-shim.js"></script>
+  `;
+
+  if (html.includes("<head>")) {
+    html = html.replace("<head>", `<head>${injection}`);
+  } else {
+    html = `${injection}\n${html}`;
+  }
+
+  html = html.replace(
+    /(data-src=["']|System\.import\(\s*["'])(?!\.\/|\/|https?:)/gi,
+    "$1./"
+  );
+  fs.writeFileSync(indexPath, html, "utf8");
+
+  return { slug, title };
+}
+
+
 async function renderCardText(title, sessionKey) {
   const { rows } = await pool.query(
     `SELECT user_name, score
@@ -546,6 +624,88 @@ bot.command("leaderboard", async (ctx) => {
   }
 });
 
+async function sendGameTemplatePicker(ctx) {
+  const senderId = ctx.from?.id;
+  if (!senderId || !ALLOWED_ADMINS.has(senderId)) {
+    return ctx.reply("⛔ Only configured bot admins can launch games.");
+  }
+
+  const { rows } = await pool.query(
+    `SELECT slug, title FROM games ORDER BY created_at DESC`
+  );
+
+  if (rows.length === 0) {
+    return ctx.reply("No game templates on the server yet. Upload one in /admin.");
+  }
+
+  const kb = new InlineKeyboard();
+  for (const g of rows) {
+    kb.text(`🎮 ${g.title}`, `launch:${g.slug}`).row();
+  }
+
+  await ctx.reply("🕹 <b>Choose a game template to launch in this chat:</b>", {
+    parse_mode: "HTML",
+    reply_markup: kb,
+  });
+}
+
+bot.command("games", sendGameTemplatePicker);
+
+bot.on("message:text", async (ctx, next) => {
+  const text = ctx.message.text || "";
+  const mentionRegex = new RegExp(`@${CLEAN_BOT_USERNAME}\\b`, "i");
+  if (mentionRegex.test(text)) {
+    return sendGameTemplatePicker(ctx);
+  }
+  return next();
+});
+
+bot.callbackQuery(/^launch:([a-z0-9-]+)$/, async (ctx) => {
+  const senderId = ctx.from?.id;
+  if (!senderId || !ALLOWED_ADMINS.has(senderId)) {
+    return ctx.answerCallbackQuery({
+      text: "Only configured bot admins can launch games.",
+      show_alert: true,
+    }).catch(() => {});
+  }
+
+  const slug = ctx.match[1];
+  const { rows } = await pool.query(
+    `SELECT slug, title FROM games WHERE slug = $1`,
+    [slug]
+  );
+
+  if (rows.length === 0) {
+    return ctx.answerCallbackQuery({ text: "Game template not found.", show_alert: true }).catch(() => {});
+  }
+
+  const { title } = rows[0];
+  const chatId = ctx.chat.id;
+  const safeChatId = String(chatId).replace("-", "m");
+  const sessionKey = `${safeChatId}__${slug}__${crypto.randomBytes(2).toString("hex")}`;
+
+  await pool.query(
+    `INSERT INTO sessions (session_key, chat_id, game_slug) VALUES ($1, $2, $3)`,
+    [sessionKey, chatId, slug]
+  );
+
+  const cardText = await renderCardText(title, sessionKey);
+  await ctx.answerCallbackQuery({ text: `Launching ${title}...` }).catch(() => {});
+
+  const edited = await ctx.editMessageText(cardText, {
+    parse_mode: "HTML",
+    reply_markup: buildPlayKeyboard(sessionKey),
+  });
+
+  if (edited && typeof edited === "object" && "message_id" in edited) {
+    await pool.query(
+      `UPDATE sessions SET message_id = $1 WHERE session_key = $2`,
+      [edited.message_id, sessionKey]
+    );
+  }
+});
+
+
 // 2. Mini App Entrypoint
 app.get("/", (req, res) => {
   const startParam = req.query.tgWebAppStartParam;
@@ -802,6 +962,82 @@ app.get("/api/admin/games", requireAdminAuth, async (_req, res) => {
   res.json(rows);
 });
 
+// Upload a new .xdc game template directly from /admin
+app.post(
+  "/api/admin/games",
+  requireAdminAuth,
+  express.raw({ type: "application/octet-stream", limit: "50mb" }),
+  async (req, res) => {
+    try {
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        return res.status(400).json({ error: "Empty .xdc file" });
+      }
+      const fileName = decodeURIComponent(req.header("X-File-Name") || "game.xdc");
+      const customTitle = decodeURIComponent(req.header("X-Game-Title") || "");
+
+      const { slug, title } = unpackXdcBuffer(req.body, fileName, customTitle);
+      await pool.query(`INSERT INTO games (slug, title) VALUES ($1, $2)`, [slug, title]);
+
+      res.json({ ok: true, slug, title });
+    } catch (err) {
+      console.error("Admin upload error:", err);
+      res.status(400).json({ error: err.message || "Failed to unpack .xdc" });
+    }
+  }
+);
+
+// Rename an existing game template
+app.patch("/api/admin/games/:slug", requireAdminAuth, async (req, res) => {
+  const slug = String(req.params.slug || "");
+  const title = String(req.body?.title || "").trim();
+  if (!/^[a-z0-9-]+$/.test(slug) || !title) {
+    return res.status(400).json({ error: "Valid slug and title are required" });
+  }
+
+  const upd = await pool.query(
+    `UPDATE games SET title = $1 WHERE slug = $2 RETURNING slug, title`,
+    [title, slug]
+  );
+  if (upd.rows.length === 0) {
+    return res.status(404).json({ error: "Game not found" });
+  }
+  res.json({ ok: true, ...upd.rows[0] });
+});
+
+// Replace the .xdc file of an existing game template (keeps the same slug & sessions)
+app.put(
+  "/api/admin/games/:slug/file",
+  requireAdminAuth,
+  express.raw({ type: "application/octet-stream", limit: "50mb" }),
+  async (req, res) => {
+    try {
+      const slug = String(req.params.slug || "");
+      if (!/^[a-z0-9-]+$/.test(slug)) {
+        return res.status(400).json({ error: "Invalid slug" });
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        return res.status(400).json({ error: "Empty .xdc file" });
+      }
+
+      const existing = await pool.query(`SELECT title FROM games WHERE slug = $1`, [slug]);
+      if (existing.rows.length === 0) {
+        return res.status(404).json({ error: "Game not found" });
+      }
+
+      const fileName = decodeURIComponent(req.header("X-File-Name") || "game.xdc");
+      const customTitle = decodeURIComponent(req.header("X-Game-Title") || "") || existing.rows[0].title;
+
+      const { title } = unpackXdcBuffer(req.body, fileName, customTitle, slug);
+      await pool.query(`UPDATE games SET title = $1 WHERE slug = $2`, [title, slug]);
+
+      res.json({ ok: true, slug, title });
+    } catch (err) {
+      console.error("Admin replace error:", err);
+      res.status(400).json({ error: err.message || "Failed to replace .xdc" });
+    }
+  }
+);
+
 app.delete("/api/admin/games/:slug", requireAdminAuth, async (req, res) => {
   const slug = String(req.params.slug || "");
   if (!/^[a-z0-9-]+$/.test(slug)) {
@@ -1023,3 +1259,5 @@ app.post("/api/admin/chats/:chatId/pbmode", requireAdminAuth, async (req, res) =
   await setChatPbMode(chatId, mode);
   res.json({ ok: true, chatId, mode });
 });
+
+
