@@ -49,5 +49,16 @@ export async function initDb() {
       pb_mode TEXT NOT NULL DEFAULT 'always',
       updated_at TIMESTAMPTZ DEFAULT NOW()
     );
+
+    CREATE TABLE IF NOT EXISTS games (
+      slug TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      is_template BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT NOW()
+    );
+
+    ALTER TABLE games
+      ADD COLUMN IF NOT EXISTS is_template BOOLEAN NOT NULL DEFAULT FALSE;
+
   `);
 }

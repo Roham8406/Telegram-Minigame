@@ -631,7 +631,10 @@ async function sendGameTemplatePicker(ctx) {
   }
 
   const { rows } = await pool.query(
-    `SELECT slug, title FROM games ORDER BY created_at DESC`
+    `SELECT slug, title
+     FROM games
+     WHERE is_template = TRUE
+     ORDER BY created_at DESC`
   );
 
   if (rows.length === 0) {
@@ -671,7 +674,9 @@ bot.callbackQuery(/^launch:([a-z0-9-]+)$/, async (ctx) => {
 
   const slug = ctx.match[1];
   const { rows } = await pool.query(
-    `SELECT slug, title FROM games WHERE slug = $1`,
+    `SELECT slug, title
+     FROM games
+     WHERE slug = $1 AND is_template = TRUE`,
     [slug]
   );
 
@@ -945,18 +950,21 @@ app.post("/api/admin/login", (req, res) => {
   res.json({ token: createAdminToken() });
 });
 
-app.get("/api/admin/games", requireAdminAuth, async (_req, res) => {
+app.get("/api/admin/games", requireAdminAuth, async (req, res) => {
+  const onlyTemplates = req.query.type === "template";
   const { rows } = await pool.query(`
     SELECT
       g.slug,
       g.title,
+      g.is_template,
       g.created_at,
       COUNT(DISTINCT s.session_key)::int AS session_count,
       COUNT(DISTINCT sc.user_id)::int AS player_count
     FROM games g
     LEFT JOIN sessions s ON s.game_slug = g.slug
     LEFT JOIN scores sc ON sc.session_key = s.session_key
-    GROUP BY g.slug, g.title, g.created_at
+    ${onlyTemplates ? "WHERE g.is_template = TRUE" : ""}
+    GROUP BY g.slug, g.title, g.is_template, g.created_at
     ORDER BY g.created_at DESC
   `);
   res.json(rows);
@@ -976,7 +984,10 @@ app.post(
       const customTitle = decodeURIComponent(req.header("X-Game-Title") || "");
 
       const { slug, title } = unpackXdcBuffer(req.body, fileName, customTitle);
-      await pool.query(`INSERT INTO games (slug, title) VALUES ($1, $2)`, [slug, title]);
+      await pool.query(
+        `INSERT INTO games (slug, title, is_template) VALUES ($1, $2, TRUE)`,
+        [slug, title]
+      );
 
       res.json({ ok: true, slug, title });
     } catch (err) {

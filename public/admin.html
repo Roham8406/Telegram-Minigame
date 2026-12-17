@@ -459,8 +459,7 @@
     }
 
     async function loadGames() {
-      const games = await apiFetch("/api/admin/games");
-      const tbody = document.getElementById("gamesBody");
+      const games = await apiFetch("/api/admin/games?type=template");      const tbody = document.getElementById("gamesBody");
       if (games.length === 0) {
         tbody.innerHTML = `<tr><td colspan="5" style="color: var(--muted);">No game templates uploaded.</td></tr>`;
         return;
