@@ -179,6 +179,35 @@
           </table>
         </div>
       </div>
+      <!-- Panel 4: Chat Game Instances -->
+      <div class="card">
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <h2 style="margin: 0;">Chat Game Instances (.xdc)</h2>
+          <div class="row">
+            <label for="minPlayersInput" style="font-size: 13px; color: var(--muted);">Players &lt;</label>
+            <input type="number" id="minPlayersInput" value="3" min="1" style="width: 72px;" />
+            <button id="pruneInstancesBtn" class="danger" onclick="deleteLowPlayerInstances()">
+              Delete Low-Player Instances
+            </button>
+          </div>
+        </div>
+        <div id="instanceStatus" class="status"></div>
+        <div style="overflow-x: auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Slug</th>
+                <th>Sessions</th>
+                <th>Players</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="instancesBody"></tbody>
+          </table>
+        </div>
+      </div>
+
     </div>
   </div>
 
@@ -458,13 +487,11 @@
       picker.click();
     }
 
-    async function loadGames() {
-      const games = await apiFetch("/api/admin/games?type=template");      const tbody = document.getElementById("gamesBody");
+    function renderGameRows(games, emptyText) {
       if (games.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" style="color: var(--muted);">No game templates uploaded.</td></tr>`;
-        return;
+        return `<tr><td colspan="5" style="color: var(--muted);">${emptyText}</td></tr>`;
       }
-      tbody.innerHTML = games
+      return games
         .map(
           (g) => `
           <tr>
@@ -481,6 +508,74 @@
         )
         .join("");
     }
+    
+    
+    let allInstances = [];
+
+    async function loadGames() {
+      const games = await apiFetch("/api/admin/games");
+      const templates = games.filter((g) => g.is_template);
+      allInstances = games.filter((g) => !g.is_template);
+
+      document.getElementById("gamesBody").innerHTML = renderGameRows(
+        templates,
+        "No game templates uploaded."
+      );
+      document.getElementById("instancesBody").innerHTML = renderGameRows(
+        allInstances,
+        "No chat-uploaded game instances."
+      );
+    }
+
+    async function deleteLowPlayerInstances() {
+      const minPlayers = Number(document.getElementById("minPlayersInput").value);
+      const statusEl = document.getElementById("instanceStatus");
+      const btn = document.getElementById("pruneInstancesBtn");
+
+      statusEl.className = "status";
+      if (!Number.isFinite(minPlayers) || minPlayers < 1) {
+        statusEl.className = "status err";
+        statusEl.textContent = "Enter a valid number (>= 1).";
+        return;
+      }
+
+      const targets = allInstances.filter((g) => Number(g.player_count) < minPlayers);
+      if (targets.length === 0) {
+        statusEl.className = "status ok";
+        statusEl.textContent = `No game instances found with fewer than ${minPlayers} players.`;
+        return;
+      }
+
+      if (!confirm(`Delete ${targets.length} game instance(s) with fewer than ${minPlayers} players?`)) {
+        return;
+      }
+
+      btn.disabled = true;
+      let deleted = 0;
+      let failed = 0;
+
+      for (const g of targets) {
+        statusEl.textContent = `Deleting ${deleted + 1}/${targets.length}: ${g.title}...`;
+        try {
+          await apiFetch(`/api/admin/games/${encodeURIComponent(g.slug)}`, {
+            method: "DELETE",
+          });
+          deleted++;
+        } catch (err) {
+          console.error(`Failed to delete ${g.slug}:`, err);
+          failed++;
+        }
+      }
+
+      btn.disabled = false;
+      statusEl.className = failed ? "status err" : "status ok";
+      statusEl.textContent = failed
+        ? `Deleted ${deleted} instance(s), ${failed} failed.`
+        : `Deleted ${deleted} game instance(s) with fewer than ${minPlayers} players.`;
+      await refreshAll();
+    }
+
+
 
     async function deleteGame(slug, title) {
       if (!confirm(`Delete "${title}" and all its scores/files?`)) return;

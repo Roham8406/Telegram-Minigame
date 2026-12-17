@@ -951,7 +951,14 @@ app.post("/api/admin/login", (req, res) => {
 });
 
 app.get("/api/admin/games", requireAdminAuth, async (req, res) => {
-  const onlyTemplates = req.query.type === "template";
+  const type = req.query.type;
+  const whereClause =
+    type === "template"
+      ? "WHERE g.is_template = TRUE"
+      : type === "instance"
+        ? "WHERE g.is_template = FALSE"
+        : "";
+
   const { rows } = await pool.query(`
     SELECT
       g.slug,
@@ -963,7 +970,7 @@ app.get("/api/admin/games", requireAdminAuth, async (req, res) => {
     FROM games g
     LEFT JOIN sessions s ON s.game_slug = g.slug
     LEFT JOIN scores sc ON sc.session_key = s.session_key
-    ${onlyTemplates ? "WHERE g.is_template = TRUE" : ""}
+    ${whereClause}
     GROUP BY g.slug, g.title, g.is_template, g.created_at
     ORDER BY g.created_at DESC
   `);
