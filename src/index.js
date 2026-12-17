@@ -399,6 +399,67 @@ async function sendAnnouncementWithRetry(chatId, text, replyToMessageId, attempt
 }
 
 // 1. Handle .xdc document uploads (restricted to ALLOWED_ADMINS)
+async function downloadFileInChunks(fileUrl, expectedSize, fileName) {
+  const CHUNK_SIZE = 64 * 1024; // 64 KB
+  const MAX_RETRIES = 3;
+
+  // Fallback to single fetch if file is tiny or size is unknown
+  if (!expectedSize || expectedSize <= CHUNK_SIZE) {
+    const res = await fetch(fileUrl, {
+      headers: { Connection: "close" },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`Download failed (${res.status})`);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  const chunks = [];
+  let offset = 0;
+
+  while (offset < expectedSize) {
+    const end = Math.min(offset + CHUNK_SIZE - 1, expectedSize - 1);
+    let chunkBuf = null;
+
+    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        const res = await fetch(fileUrl, {
+          headers: {
+            Range: `bytes=${offset}-${end}`,
+            Connection: "close",
+          },
+          signal: AbortSignal.timeout(12000),
+        });
+
+        if (res.status === 200) {
+          // Server ignored Range and returned the full file
+          return Buffer.from(await res.arrayBuffer());
+        }
+        if (res.status !== 206) {
+          throw new Error(`Unexpected status ${res.status}`);
+        }
+
+        chunkBuf = Buffer.from(await res.arrayBuffer());
+        break;
+      } catch (err) {
+        console.warn(`[xdc] chunk ${offset}-${end} attempt ${attempt} failed:`, err.message);
+        if (attempt === MAX_RETRIES) throw err;
+        await new Promise((r) => setTimeout(r, attempt * 1000));
+      }
+    }
+
+    chunks.push(chunkBuf);
+    offset += chunkBuf.length;
+
+    if (expectedSize > 1024 * 1024 && (offset % (512 * 1024) < CHUNK_SIZE || offset >= expectedSize)) {
+      const pct = Math.min(100, (offset / expectedSize) * 100).toFixed(1);
+      console.log(`[xdc] progress ${fileName}: ${(offset / 1048576).toFixed(2)}/${(expectedSize / 1048576).toFixed(2)} MB (${pct}%)`);
+    }
+  }
+
+  return Buffer.concat(chunks, offset);
+}
+
+
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
   console.log("[xdc] received document:", doc.file_name, "size:", doc.file_size, "from:", ctx.from?.id, "chat:", ctx.chat?.id);
@@ -441,50 +502,9 @@ bot.on("message:document", async (ctx) => {
       );
     };
 
-    const response = await fetch(fileUrl, {
-      headers: { Connection: "close" },
-      signal: controller.signal,
-    });
-    console.log("[xdc] fetch response status:", response.status, response.statusText);
-    if (!response.ok) {
-      clearTimeout(idleTimer);
-      throw new Error("Failed to download .xdc from Telegram");
-    }
-
-    const expectedBytes = Number(response.headers.get("content-length")) || doc.file_size || 0;
-    const isLargeFile = expectedBytes > 1024 * 1024;
-    const startedAt = Date.now();
-
-    console.log("[xdc] reading response stream...");
-    const chunks = [];
-    let totalBytes = 0;
-
-    const progressTimer = setInterval(() => {
-      if (!isLargeFile && totalBytes <= 1024 * 1024) return;
-      const elapsedSec = Math.max(1, (Date.now() - startedAt) / 1000);
-      const mbDone = (totalBytes / (1024 * 1024)).toFixed(2);
-      const kbps = (totalBytes / 1024 / elapsedSec).toFixed(1);
-      if (expectedBytes > 0) {
-        const mbTotal = (expectedBytes / (1024 * 1024)).toFixed(2);
-        const pct = Math.min(100, (totalBytes / expectedBytes) * 100).toFixed(1);
-        console.log(`[xdc] progress ${doc.file_name}: ${mbDone}/${mbTotal} MB (${pct}%) @ ${kbps} KB/s`);
-      } else {
-        console.log(`[xdc] progress ${doc.file_name}: ${mbDone} MB @ ${kbps} KB/s`);
-      }
-    }, 10000);
-
-    try {
-      for await (const chunk of response.body) {
-        resetIdle();
-        chunks.push(chunk);
-        totalBytes += chunk.length;
-      }
-    } finally {
-      clearTimeout(idleTimer);
-      clearInterval(progressTimer);
-    }
-    const buffer = Buffer.concat(chunks, totalBytes);
-console.log("[xdc] buffer ready, bytes:", buffer.length, "creating AdmZip...");
+    const expectedSize = file.file_size || doc.file_size || 0;
+    const buffer = await downloadFileInChunks(fileUrl, expectedSize, doc.file_name);
+    console.log("[xdc] buffer ready, bytes:", buffer.length, "creating AdmZip...");
     const zip = new AdmZip(buffer);
     console.log("[xdc] AdmZip created, entries:", zip.getEntries().length);
 
