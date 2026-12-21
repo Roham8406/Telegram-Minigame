@@ -713,23 +713,27 @@ async function downloadFileInChunks(fileUrl, expectedSize, fileName) {
 }
 
 bot.on("message", async (ctx, next) => {
-  const replyTo = ctx.message?.reply_to_message;
+  const msgObj = ctx.message;
+  const replyTo = msgObj?.reply_to_message;
   const targetUsername = replyTo?.from?.username?.toLowerCase();
-  if (targetUsername === "mirsalarus") {
+  const senderText = String(msgObj?.text || msgObj?.caption || "");
+
+  if (targetUsername === "mirsalarus" && /فاااال/.test(senderText)) {
     const ghazalText = pickRandomGhazal();
-    const msg =
+    const reply =
       `🍉 یلدات مبارک! شب یلدا را شاد و خجسته باد.\n\n` +
       `<b>فال حافظ:</b>\n` +
       `${escapeHtml(ghazalText)}`;
-    await ctx.reply(msg, {
+    await ctx.reply(reply, {
       parse_mode: "HTML",
-      reply_parameters: { message_id: ctx.message.message_id },
+      reply_parameters: { message_id: msgObj.message_id },
     }).catch((err) => {
       console.error("[yalda] failed to send ghazal:", err?.message || err);
     });
   }
   return next();
 });
+
 
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
