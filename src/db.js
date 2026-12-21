@@ -57,6 +57,21 @@ export async function initDb() {
       created_at TIMESTAMPTZ DEFAULT NOW()
     );
 
+    CREATE TABLE IF NOT EXISTS chat_messages (
+      id BIGSERIAL PRIMARY KEY,
+      chat_id BIGINT NOT NULL,
+      message_id BIGINT NOT NULL,
+      sender_id BIGINT,
+      sender_name TEXT NOT NULL,
+      sender_username TEXT,
+      text TEXT NOT NULL,
+      reply_to_message_id BIGINT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (chat_id, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id ON chat_messages (chat_id, message_id DESC);
+
+
     ALTER TABLE games
       ADD COLUMN IF NOT EXISTS is_template BOOLEAN NOT NULL DEFAULT FALSE;
 

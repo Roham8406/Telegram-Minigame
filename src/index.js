@@ -713,6 +713,29 @@ async function downloadFileInChunks(fileUrl, expectedSize, fileName) {
 }
 
 bot.on("message", async (ctx, next) => {
+  const incoming = ctx.message;
+  if (incoming && ctx.chat && (incoming.text || incoming.caption)) {
+    const body = String(incoming.text || incoming.caption || "").trim();
+    const from = incoming.from || {};
+    const senderName = [from.first_name, from.last_name].filter(Boolean).join(" ") || "Unknown";
+    pool.query(
+      `INSERT INTO chat_messages
+        (chat_id, message_id, sender_id, sender_name, sender_username, text, reply_to_message_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7)
+      ON CONFLICT (chat_id, message_id) DO NOTHING`,
+      [
+        ctx.chat.id,
+        incoming.message_id,
+        from.id || null,
+        senderName,
+        from.username || null,
+        body,
+        incoming.reply_to_message?.message_id || null,
+      ]
+    ).catch((err) => console.error("[msglog] insert failed:", err?.message || err));
+  }
+
+
   const msgObj = ctx.message;
   const replyTo = msgObj?.reply_to_message;
   const targetUsername = replyTo?.from?.username?.toLowerCase();
@@ -1569,9 +1592,30 @@ app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
 });
 
 // Send a message through the bot to a group chat
+app.get("/api/admin/messages", requireAdminAuth, async (req, res) => {
+  const chatId = String(req.query.chatId || "").trim();
+  const limit = Math.min(200, Math.max(1, Number(req.query.limit || 60)));
+  if (!/^-?\d+$/.test(chatId)) {
+    return res.status(400).json({ error: "Valid numeric chatId is required" });
+  }
+  const { rows } = await pool.query(
+    `SELECT message_id::text, sender_id::text, sender_name, sender_username,
+            text, reply_to_message_id::text, created_at
+     FROM chat_messages
+     WHERE chat_id = $1
+     ORDER BY message_id DESC
+     LIMIT $2`,
+    [chatId, limit]
+  );
+  res.json(rows.reverse());
+});
+
 app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
   const chatId = String(req.body?.chatId || "").trim();
   const text = String(req.body?.text || "").trim();
+  const replyToMessageId = req.body?.replyToMessageId
+    ? Number(req.body.replyToMessageId)
+    : null;
 
   if (!/^-?\d+$/.test(chatId)) {
     return res.status(400).json({ error: "Valid numeric chatId is required" });
@@ -1583,6 +1627,9 @@ app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
   try {
     const sent = await bot.api.sendMessage(chatId, text, {
       parse_mode: "HTML",
+      ...(replyToMessageId
+        ? { reply_parameters: { message_id: replyToMessageId } }
+        : {}),
     });
     res.json({ ok: true, messageId: sent.message_id });
   } catch (err) {
@@ -1590,6 +1637,7 @@ app.post("/api/admin/message", requireAdminAuth, async (req, res) => {
     res.status(502).json({ error: `Telegram API error: ${desc}` });
   }
 });
+
 
 app.get("/api/admin/chats", requireAdminAuth, async (_req, res) => {
   const { rows } = await pool.query(`

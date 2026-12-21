@@ -115,18 +115,34 @@
       </div>
 
       <!-- Panel 1: Send Message Through Bot -->
+            <!-- Panel 1: Group Messages Inbox & Reply -->
       <div class="card">
-        <h2>Send Message to Group via Bot</h2>
+        <div class="row" style="justify-content: space-between; margin-bottom: 10px;">
+          <h2 style="margin: 0;">Group Messages &amp; Reply</h2>
+          <div class="row">
+            <label style="font-size: 13px; color: var(--muted);">
+              <input type="checkbox" id="autoPollToggle" checked onchange="togglePolling()" /> Auto-refresh (4s)
+            </label>
+            <button class="secondary" onclick="loadMessages()">Load Messages</button>
+          </div>
+        </div>
         <div class="row">
-          <select id="chatSelect" onchange="syncChatInput()" style="min-width: 240px;">
+          <select id="chatSelect" onchange="onChatSelected()" style="min-width: 240px;">
             <option value="">Select active group chat...</option>
           </select>
-          <input type="text" id="chatIdInput" placeholder="Or enter chat_id (e.g. -100...)" style="flex: 1;" />
+          <input type="text" id="chatIdInput" placeholder="Or enter chat_id (e.g. -100...)" style="flex: 1;" onchange="loadMessages()" />
         </div>
-        <textarea id="botMessageInput" placeholder="Write message (supports Telegram HTML like &lt;b&gt;bold&lt;/b&gt;, &lt;i&gt;italic&lt;/i&gt;)..."></textarea>
+        <div id="messagesFeed" style="margin-top: 12px; max-height: 340px; overflow-y: auto; background: #10131a; border: 1px solid var(--border); border-radius: 8px; padding: 12px;">
+          <div style="color: var(--muted);">Select a group to view recent messages.</div>
+        </div>
+        <div id="replyBanner" class="hidden row" style="margin-top: 10px; justify-content: space-between; background: #1e2536; padding: 8px 12px; border-radius: 8px; font-size: 13px;">
+          <span id="replyBannerText"></span>
+          <button class="secondary" style="height: 28px; padding: 0 10px;" onclick="clearReplyTarget()">Cancel Reply</button>
+        </div>
+        <textarea id="botMessageInput" placeholder="Write message or reply (supports Telegram HTML like &lt;b&gt;bold&lt;/b&gt;)..."></textarea>
         <div class="row" style="margin-top: 10px; justify-content: space-between;">
           <span class="badge">HTML formatting enabled</span>
-          <button id="sendMsgBtn" onclick="sendBotMessage()">Send to Group</button>
+          <button id="sendMsgBtn" onclick="sendBotMessage()">Send Message</button>
         </div>
         <div id="msgStatus" class="status"></div>
       </div>
@@ -299,6 +315,76 @@
       }
     }
 
+    let replyTarget = null;
+    let pollTimer = null;
+
+    function setReplyTarget(messageId, senderName, text) {
+      replyTarget = { messageId, senderName, text };
+      document.getElementById("replyBanner").classList.remove("hidden");
+      document.getElementById("replyBannerText").textContent =
+        `Replying to ${senderName} (#${messageId}): ${text.slice(0, 80)}`;
+      document.getElementById("botMessageInput").focus();
+    }
+
+    function clearReplyTarget() {
+      replyTarget = null;
+      document.getElementById("replyBanner").classList.add("hidden");
+      document.getElementById("replyBannerText").textContent = "";
+    }
+
+    function onChatSelected() {
+      syncChatInput();
+      clearReplyTarget();
+      loadMessages();
+    }
+
+    async function loadMessages() {
+      const chatId = document.getElementById("chatIdInput").value.trim();
+      const feed = document.getElementById("messagesFeed");
+      if (!/^-?\d+$/.test(chatId)) return;
+
+      const msgs = await apiFetch(
+        `/api/admin/messages?chatId=${encodeURIComponent(chatId)}&limit=60`
+      );
+      if (!msgs.length) {
+        feed.innerHTML = `<div style="color: var(--muted);">No logged messages yet for ${escapeHtml(chatId)}.</div>`;
+        return;
+      }
+
+      feed.innerHTML = msgs.map((m) => {
+        const handle = m.sender_username ? ` @${escapeHtml(m.sender_username)}` : "";
+        const replyRef = m.reply_to_message_id
+          ? `<div style="font-size:12px;color:var(--muted);">↩ reply to #${escapeHtml(m.reply_to_message_id)}</div>`
+          : "";
+        return `
+          <div style="padding:8px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:12px;">
+            <div>
+              <div style="font-size:12px;color:var(--muted);">
+                <strong>${escapeHtml(m.sender_name)}</strong>${handle} · #${escapeHtml(m.message_id)} · ${new Date(m.created_at).toLocaleTimeString()}
+              </div>
+              ${replyRef}
+              <div style="margin-top:3px;white-space:pre-wrap;">${escapeHtml(m.text)}</div>
+            </div>
+            <button class="secondary" style="height:30px;padding:0 10px;flex-shrink:0;"
+              onclick='setReplyTarget(${JSON.stringify(m.message_id)}, ${JSON.stringify(m.sender_name)}, ${JSON.stringify(m.text)})'>
+              Reply
+            </button>
+          </div>`;
+      }).join("");
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    function togglePolling() {
+      clearInterval(pollTimer);
+      if (document.getElementById("autoPollToggle").checked) {
+        pollTimer = setInterval(() => {
+          if (!document.getElementById("dashboardView").classList.contains("hidden")) {
+            loadMessages().catch(() => {});
+          }
+        }, 4000);
+      }
+    }
+
     async function sendBotMessage() {
       const chatId = document.getElementById("chatIdInput").value.trim();
       const text = document.getElementById("botMessageInput").value.trim();
@@ -315,13 +401,22 @@
 
       btn.disabled = true;
       try {
+        const payload = {
+          chatId,
+          text,
+          replyToMessageId: replyTarget ? replyTarget.messageId : null,
+        };
         const res = await apiFetch("/api/admin/message", {
           method: "POST",
-          body: JSON.stringify({ chatId, text }),
+          body: JSON.stringify(payload),
         });
         statusEl.className = "status ok";
-        statusEl.textContent = `Message sent to ${chatId} (message_id: ${res.messageId}).`;
+        statusEl.textContent = replyTarget
+          ? `Replied to #${replyTarget.messageId} in ${chatId} (message_id: ${res.messageId}).`
+          : `Message sent to ${chatId} (message_id: ${res.messageId}).`;
         document.getElementById("botMessageInput").value = "";
+        clearReplyTarget();
+        await loadMessages();
       } catch (err) {
         statusEl.className = "status err";
         statusEl.textContent = err.message;
