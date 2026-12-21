@@ -113,15 +113,22 @@ app.use((req, res, next) => {
   next();
 });
 
-function verifyInitData(initData) {
-  if (!initData) return null;
+function verifyInitData(initData, meta = "") {
+  if (!initData) {
+    console.warn(`[auth] 401 empty initData ${meta}`);
+    return null;
+  }
+
   const params = new URLSearchParams(initData);
   const hash = params.get("hash");
-  if (!hash) return null;
+  if (!hash) {
+    console.warn(`[auth] 401 missing hash keys=${Array.from(params.keys()).join(",")} ${meta}`);
+    return null;
+  }
 
   params.delete("hash");
   const dataCheckString = Array.from(params.entries())
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
     .join("\n");
 
@@ -135,10 +142,48 @@ function verifyInitData(initData) {
     .update(dataCheckString)
     .digest("hex");
 
-  if (computedHash !== hash) return null;
+  if (computedHash !== hash) {
+    // Check strictly for diagnostics whether raw decodeURIComponent (preserving '+') would have matched
+    let rawMatches = false;
+    try {
+      const rawCheck = initData
+        .split("&")
+        .map((part) => {
+          const i = part.indexOf("=");
+          return [
+            decodeURIComponent(i === -1 ? part : part.slice(0, i)),
+            decodeURIComponent(i === -1 ? "" : part.slice(i + 1)),
+          ];
+        })
+        .filter(([k]) => k !== "hash")
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("\n");
+      const rawHash = crypto
+        .createHmac("sha256", secretKey)
+        .update(rawCheck)
+        .digest("hex");
+      rawMatches = rawHash === hash;
+    } catch {}
+
+    console.warn(
+      `[auth] 401 hash_mismatch keys=${Array.from(params.keys()).join(",")} len=${initData.length} hasPlus=${initData.includes("+")} rawMatches=${rawMatches} auth_date=${params.get("auth_date")} ${meta}`
+    );
+    return null;
+  }
 
   const userJson = params.get("user");
-  return userJson ? JSON.parse(userJson) : null;
+  if (!userJson) {
+    console.warn(`[auth] 401 missing user keys=${Array.from(params.keys()).join(",")} ${meta}`);
+    return null;
+  }
+
+  try {
+    return JSON.parse(userJson);
+  } catch {
+    console.warn(`[auth] 401 bad_user_json ${meta}`);
+    return null;
+  }
 }
 
 function slugify(str) {
@@ -753,7 +798,7 @@ app.get("/", (req, res) => {
 // 3. webxdc State Sync & Score API
 app.get("/api/updates", async (req, res) => {
   res.set("Cache-Control", "no-store");
-  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"));
+  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"), `GET ${req.query.session || ""}`);
   if (!tgUser) {
     return res.status(401).json({ error: "Invalid Telegram initData signature" });
   }
@@ -782,7 +827,7 @@ app.get("/api/updates", async (req, res) => {
 
 app.post("/api/updates", async (req, res) => {
   const sessionKey = String(req.query.session || "");
-  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"));
+  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"), `POST ${sessionKey}`);
 
   if (!tgUser) {
     return res.status(401).json({ error: "Invalid Telegram initData signature" });
