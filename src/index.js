@@ -8,6 +8,27 @@ import { Bot, InlineKeyboard } from "grammy";
 import { parse as parseToml } from "smol-toml";
 import { initDb, pool } from "./db.js";
 import dns from "node:dns";
+import { readFileSync } from "node:fs";
+
+const HAFEZ_GHAZALS_PATH = path.resolve(__dirname, "../data/hafez_ghazals.json");
+let HAFEZ_GHAZALS = [];
+try {
+  const raw = JSON.parse(readFileSync(HAFEZ_GHAZALS_PATH, "utf8"));
+  if (Array.isArray(raw)) HAFEZ_GHAZALS = raw;
+  console.log("[init] loaded Hafez ghazals:", HAFEZ_GHAZALS.length);
+} catch (err) {
+  console.warn("[init] could not load hafez_ghazals.json:", err.message);
+}
+
+function pickRandomGhazal() {
+  if (!HAFEZ_GHAZALS.length) {
+    return "الا یا ایها الساقی ادر کاسا و ناولها\nکه عشق آسان نمود اول ولی افتاد مشکل‌ها";
+  }
+  const g = HAFEZ_GHAZALS[Math.floor(Math.random() * HAFEZ_GHAZALS.length)];
+  const lines = Array.isArray(g.lines) ? g.lines.join("\n") : String(g.text || "");
+  return `${g.title ? g.title + "\n\n" : ""}${lines}`;
+}
+
 dns.setDefaultResultOrder("ipv4first");
 
 
@@ -170,6 +191,9 @@ if (!BOT_TOKEN || !BOT_USERNAME || !ADMIN_PASSWORD_HASH) {
 const CLEAN_BOT_USERNAME = BOT_USERNAME.replace(/^@+/, "").trim();
 const CLEAN_SHORT_NAME = MINI_APP_SHORT_NAME.replace(/^\/+|\/+$/g, "").trim();
 const TELEGRAM_API_BASE = TELEGRAM_PROXY_URL.replace(/\/+$/, "");
+
+
+
 
 const ALLOWED_ADMINS = new Set(
   ADMIN_IDS.split(",")
@@ -686,6 +710,24 @@ async function downloadFileInChunks(fileUrl, expectedSize, fileName) {
   return Buffer.concat(chunks, offset);
 }
 
+bot.on("message", async (ctx, next) => {
+  const replyTo = ctx.message?.reply_to_message;
+  const targetUsername = replyTo?.from?.username?.toLowerCase();
+  if (targetUsername === "mirsalarus") {
+    const ghazalText = pickRandomGhazal();
+    const msg =
+      `🍉 یلدات مبارک! شب یلدا را شاد و خجسته باد.\n\n` +
+      `<b>فال حافظ:</b>\n` +
+      `${escapeHtml(ghazalText)}`;
+    await ctx.reply(msg, {
+      parse_mode: "HTML",
+      reply_parameters: { message_id: ctx.message.message_id },
+    }).catch((err) => {
+      console.error("[yalda] failed to send ghazal:", err?.message || err);
+    });
+  }
+  return next();
+});
 
 bot.on("message:document", async (ctx) => {
   const doc = ctx.message.document;
