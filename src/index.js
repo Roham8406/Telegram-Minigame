@@ -718,7 +718,11 @@ bot.on("message", async (ctx, next) => {
   const targetUsername = replyTo?.from?.username?.toLowerCase();
   const senderText = String(msgObj?.text || msgObj?.caption || "");
 
-  if (targetUsername === "mirsalarus" && /فاااال/.test(senderText)) {
+  const isReplyToTarget = targetUsername === "mirsalarus";
+  const mentionsTarget = /(?:^|[^a-z0-9_])@mirsalarus(?=$|[^a-z0-9_])/i.test(senderText);
+  const hasFalKeyword = /فاااال/.test(senderText);
+
+  if ((isReplyToTarget || mentionsTarget) && hasFalKeyword) {
     const ghazalText = pickRandomGhazal();
     const reply =
       `🍉 یلدات مبارک! شب یلدا را شاد و خجسته باد.\n\n` +
@@ -733,6 +737,7 @@ bot.on("message", async (ctx, next) => {
   }
   return next();
 });
+
 
 
 bot.on("message:document", async (ctx) => {
