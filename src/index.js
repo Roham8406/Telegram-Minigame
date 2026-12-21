@@ -14,6 +14,144 @@ dns.setDefaultResultOrder("ipv4first");
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GAMES_DIR = path.resolve(__dirname, "../games");
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
+const LOCAL_TG_SDK_PATH = path.join(PUBLIC_DIR, "telegram-web-app.js");
+
+function getTgSdkSrc() {
+  return fs.existsSync(LOCAL_TG_SDK_PATH)
+    ? "/telegram-web-app.js"
+    : "https://telegram.org/js/telegram-web-app.js";
+}
+
+const TG_INIT_BRIDGE_JS = `(function () {
+  if (window.__tgInitBridgeLoaded) return;
+  window.__tgInitBridgeLoaded = true;
+
+  function readFromHash() {
+    try {
+      var hash = window.location.hash || "";
+      if (!hash) return "";
+      var parts = hash.replace(/^#/, "").split("&");
+      for (var i = 0; i < parts.length; i++) {
+        var eq = parts[i].indexOf("=");
+        var k = eq === -1 ? parts[i] : parts[i].slice(0, eq);
+        if (k === "tgWebAppData") {
+          var v = eq === -1 ? "" : parts[i].slice(eq + 1);
+          try { return decodeURIComponent(v); } catch (e) { return v; }
+        }
+      }
+      return "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function readFromSession(key) {
+    try { return sessionStorage.getItem(key) || ""; } catch (e) { return ""; }
+  }
+
+  function readFromTgSession() {
+    try {
+      var raw = sessionStorage.getItem("__telegram__initParams");
+      if (!raw) return "";
+      var parsed = JSON.parse(raw);
+      return (parsed && typeof parsed.tgWebAppData === "string") ? parsed.tgWebAppData : "";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  var sdkPresent = !!(window.Telegram && window.Telegram.WebApp);
+  var tg = sdkPresent ? window.Telegram.WebApp : null;
+  var sdkInit = (tg && typeof tg.initData === "string") ? tg.initData : "";
+  var hashRaw = window.location.hash || "";
+  var fromHash = readFromHash();
+  var fromSS = readFromSession("__tg_init_data");
+  var fromTgSS = readFromTgSession();
+  var rootH = readFromSession("__tg_root_hash") || "?";
+
+  var recovered = sdkInit || fromHash || fromSS || fromTgSS || "";
+  if (recovered) {
+    try { sessionStorage.setItem("__tg_init_data", recovered); } catch (e) {}
+  }
+
+  // Leave working phones completely untouched
+  if (sdkInit) return;
+
+  var source = fromHash ? "hash" : fromSS ? "ss" : fromTgSS ? "tgss" : "none";
+  var diag = "sdk=" + (sdkPresent ? 1 : 0)
+    + ";sdkInit=0"
+    + ";rootH=" + rootH
+    + ";hash=" + (hashRaw ? 1 : 0)
+    + ";hData=" + (fromHash ? 1 : 0)
+    + ";ss=" + (fromSS ? 1 : 0)
+    + ";tgss=" + (fromTgSS ? 1 : 0)
+    + ";src=" + source;
+
+  if (recovered) {
+    var parsedUser = null;
+    var startParam = "";
+    try {
+      var p = new URLSearchParams(recovered);
+      var u = p.get("user");
+      if (u) parsedUser = JSON.parse(u);
+      startParam = p.get("start_param") || "";
+    } catch (e) {}
+
+    var fallbackUnsafe = {
+      user: parsedUser || undefined,
+      start_param: startParam || undefined,
+    };
+
+    if (!window.Telegram) window.Telegram = {};
+    if (!window.Telegram.WebApp) {
+      window.Telegram.WebApp = {
+        initData: recovered,
+        initDataUnsafe: fallbackUnsafe,
+        ready: function () {},
+        expand: function () {},
+      };
+    } else {
+      try {
+        var d1 = Object.getOwnPropertyDescriptor(window.Telegram.WebApp, "initData");
+        if (!d1 || d1.configurable || d1.writable) {
+          Object.defineProperty(window.Telegram.WebApp, "initData", {
+            value: recovered,
+            configurable: true,
+          });
+        }
+      } catch (e) {}
+      try {
+        var d2 = Object.getOwnPropertyDescriptor(window.Telegram.WebApp, "initDataUnsafe");
+        if ((!d2 || d2.configurable || d2.writable) && fallbackUnsafe.user) {
+          Object.defineProperty(window.Telegram.WebApp, "initDataUnsafe", {
+            value: fallbackUnsafe,
+            configurable: true,
+          });
+        }
+      } catch (e) {}
+    }
+  }
+
+  if (typeof window.fetch === "function") {
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      try {
+        var url = typeof input === "string" ? input : (input && input.url) || "";
+        if (url.indexOf("/api/updates") !== -1) {
+          var opts = init ? Object.assign({}, init) : {};
+          var headers = new Headers(opts.headers || (input && input.headers) || undefined);
+          if (!headers.get("X-Telegram-Init-Data") && recovered) {
+            headers.set("X-Telegram-Init-Data", recovered);
+          }
+          headers.set("X-Tg-Diag", diag);
+          opts.headers = headers;
+          return origFetch(input, opts);
+        }
+      } catch (e) {}
+      return origFetch(input, init);
+    };
+  }
+})();`;
 
 const {
   BOT_TOKEN,
@@ -64,6 +202,50 @@ const app = express();
 
 app.use(express.json({ limit: "2mb" }));
 app.use(express.static(PUBLIC_DIR));
+app.get("/tg-init-bridge.js", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.type("application/javascript").send(TG_INIT_BRIDGE_JS);
+});
+
+app.get(["/play/:slug/", "/play/:slug/index.html"], (req, res, next) => {
+  const slug = String(req.params.slug || "");
+  if (!/^[a-z0-9-]+$/.test(slug)) return next();
+
+  const indexPath = path.resolve(GAMES_DIR, slug, "index.html");
+  if (
+    !indexPath.startsWith(GAMES_DIR + path.sep) ||
+    !fs.existsSync(indexPath) ||
+    !fs.statSync(indexPath).isFile()
+  ) {
+    return next();
+  }
+
+  let html = fs.readFileSync(indexPath, "utf8");
+  if (fs.existsSync(LOCAL_TG_SDK_PATH)) {
+    html = html.replace(
+      /https:\/\/telegram\.org\/js\/telegram-web-app\.js/gi,
+      "/telegram-web-app.js"
+    );
+  }
+  if (!html.includes("/tg-init-bridge.js")) {
+    if (/<script\b[^>]*\bsrc=["']\/telegram-webxdc-shim\.js["'][^>]*>/i.test(html)) {
+      html = html.replace(
+        /<script\b[^>]*\bsrc=["']\/telegram-webxdc-shim\.js["'][^>]*>/i,
+        (match) => `<script src="/tg-init-bridge.js"></script>\n${match}`
+      );
+    } else if (/<head[^>]*>/i.test(html)) {
+      html = html.replace(
+        /<head[^>]*>/i,
+        (m) => `${m}\n<script src="/tg-init-bridge.js"></script>`
+      );
+    } else {
+      html = `<script src="/tg-init-bridge.js"></script>\n${html}`;
+    }
+  }
+
+  res.set("Cache-Control", "no-store");
+  return res.type("html").send(html);
+});
 app.use("/play", express.static(GAMES_DIR));
 app.get(["/webxdc.js", "/play/:slug/webxdc.js"], (req, res) => {
   res.sendFile(path.join(PUBLIC_DIR, "telegram-webxdc-shim.js"));
@@ -787,18 +969,53 @@ app.get("/", (req, res) => {
         sameSite: "none",
         secure: true,
       });
-      return res.redirect(
-        `/play/${slug}/index.html?session=${encodeURIComponent(startParam)}`
-      );
+      res.set("Cache-Control", "no-store");
+      const targetUrl = `/play/${slug}/index.html?session=${encodeURIComponent(startParam)}`;
+      const safeTarget = JSON.stringify(targetUrl).replace(/</g, "\\u003c");
+      return res.type("html").send(`<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<script>
+(function () {
+  var hash = window.location.hash || "";
+  try {
+    sessionStorage.setItem("__tg_root_hash", hash ? "1" : "0");
+    if (hash) {
+      var parts = hash.slice(1).split("&");
+      for (var i = 0; i < parts.length; i++) {
+        var eq = parts[i].indexOf("=");
+        var k = eq === -1 ? parts[i] : parts[i].slice(0, eq);
+        if (k === "tgWebAppData") {
+          var v = eq === -1 ? "" : parts[i].slice(eq + 1);
+          var raw = v;
+          try { raw = decodeURIComponent(v); } catch (e) {}
+          if (raw) sessionStorage.setItem("__tg_init_data", raw);
+          break;
+        }
+      }
+    }
+  } catch (e) {}
+  window.location.replace(${safeTarget} + hash);
+})();
+</script>
+</head>
+<body></body>
+</html>`);
     }
   }
   res.send("Telegram webxdc Bridge is running.");
 });
 
+
 // 3. webxdc State Sync & Score API
 app.get("/api/updates", async (req, res) => {
   res.set("Cache-Control", "no-store");
-  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"), `GET ${req.query.session || ""}`);
+  const diag = String(req.header("X-Tg-Diag") || "none").slice(0, 120);
+  const tgUser = verifyInitData(
+    req.header("X-Telegram-Init-Data"),
+    `GET ${req.query.session || ""} diag=${diag}`
+  );
   if (!tgUser) {
     return res.status(401).json({ error: "Invalid Telegram initData signature" });
   }
@@ -827,8 +1044,11 @@ app.get("/api/updates", async (req, res) => {
 
 app.post("/api/updates", async (req, res) => {
   const sessionKey = String(req.query.session || "");
-  const tgUser = verifyInitData(req.header("X-Telegram-Init-Data"), `POST ${sessionKey}`);
-
+  const diag = String(req.header("X-Tg-Diag") || "none").slice(0, 120);
+  const tgUser = verifyInitData(
+    req.header("X-Telegram-Init-Data"),
+    `POST ${sessionKey} diag=${diag}`
+  );
   if (!tgUser) {
     return res.status(401).json({ error: "Invalid Telegram initData signature" });
   }
