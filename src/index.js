@@ -10,7 +10,13 @@ import { initDb, pool } from "./db.js";
 import dns from "node:dns";
 import { readFileSync } from "node:fs";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const GAMES_DIR = path.resolve(__dirname, "../games");
+const PUBLIC_DIR = path.resolve(__dirname, "../public");
+
+const LOCAL_TG_SDK_PATH = path.join(PUBLIC_DIR, "telegram-web-app.js");
 const HAFEZ_GHAZALS_PATH = path.resolve(__dirname, "../data/hafez_ghazals.json");
+
 let HAFEZ_GHAZALS = [];
 try {
   const raw = JSON.parse(readFileSync(HAFEZ_GHAZALS_PATH, "utf8"));
@@ -32,10 +38,6 @@ function pickRandomGhazal() {
 dns.setDefaultResultOrder("ipv4first");
 
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const GAMES_DIR = path.resolve(__dirname, "../games");
-const PUBLIC_DIR = path.resolve(__dirname, "../public");
-const LOCAL_TG_SDK_PATH = path.join(PUBLIC_DIR, "telegram-web-app.js");
 
 function getTgSdkSrc() {
   return fs.existsSync(LOCAL_TG_SDK_PATH)
